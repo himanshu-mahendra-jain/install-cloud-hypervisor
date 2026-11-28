@@ -292,6 +292,7 @@ else
     )" || error "Could not read the release list from $RELEASES_URL.atom."
 
     FALLBACK_TAG=""
+    FALLBACK_KERNEL=""
     for tag in $CANDIDATE_TAGS; do
         version_newer "$LATEST_VERSION" "${tag#v}" || continue
         candidate_kernel="$(required_kernel "$tag")" \
@@ -299,7 +300,7 @@ else
         [[ -n "$candidate_kernel" ]] || continue
         if ! version_newer "$candidate_kernel" "$HOST_KERNEL_LINE"; then
             FALLBACK_TAG="$tag"
-            REQUIRED_KERNEL="$candidate_kernel"
+            FALLBACK_KERNEL="$candidate_kernel"
             break
         fi
     done
@@ -308,7 +309,7 @@ else
         || error "No recent Cloud Hypervisor release supports host kernel $HOST_KERNEL. Upgrade the host kernel to $REQUIRED_KERNEL or newer."
 
     RELEASE_TAG="$FALLBACK_TAG"
-    echo "    Using $RELEASE_TAG, which supports host kernel $REQUIRED_KERNEL or newer."
+    echo "    Using $RELEASE_TAG, which supports host kernel $FALLBACK_KERNEL or newer."
     echo "    Upgrade the host kernel to get $LATEST_TAG and later releases."
 fi
 
@@ -575,6 +576,6 @@ echo "Snapshots        : $SNAPSHOTS_DIR"
 echo
 
 if [[ "$RELEASE_TAG" != "$LATEST_TAG" ]]; then
-    echo "Note: $LATEST_TAG needs host kernel newer than $HOST_KERNEL; upgrade the host kernel to get it."
+    echo "Note: $LATEST_TAG needs host kernel $REQUIRED_KERNEL or newer (this host runs $HOST_KERNEL); upgrade the host kernel to get it."
     echo
 fi
