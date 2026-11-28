@@ -426,7 +426,7 @@ else
 
         echo "    Checking required VM features"
 
-        for opt in VIRTIO_PCI VIRTIO_BLK VIRTIO_NET EXT4_FS; do
+        for opt in VIRTIO_PCI VIRTIO_BLK VIRTIO_NET VIRTIO_MEM EXT4_FS; do
             grep -q "^CONFIG_${opt}=y" .config \
                 || error "Cloud Hypervisor kernel lacks CONFIG_${opt}=y"
         done
@@ -563,7 +563,7 @@ run_as_target "$CH" \
     --net "tap=$TAP_IF" \
     --cpus "boot=1,max=4" \
     --api-socket "$CH_SOCK" \
-    --memory "size=256M,hotplug_method=acpi,hotplug_size=2G" \
+    --memory "size=256M,hotplug_method=virtio-mem,hotplug_size=2G" \
     --serial tty \
     --console off \
     --cmdline "console=ttyS0,115200 root=/dev/vda rootfstype=ext4 rw init=/sbin/init"

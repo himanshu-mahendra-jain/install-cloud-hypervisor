@@ -34,18 +34,19 @@ set -euo pipefail
 #   acl, ca-certificates, curl, file
 #
 # Optional environment variables:
-#   FORCE=1          reinstall even if the latest version is already installed
-#   GITHUB_TOKEN=... authenticate GitHub API requests (avoids rate limits)
+#   FORCE=1          reinstall even if the target or a newer version is already installed
 #
 # The installer:
 #   - Enforces root execution (auto-elevates via sudo if needed)
 #   - Identifies initiating non-root user to configure KVM access
 #   - Automatically installs missing system packages via apt
 #   - Resolves and downloads the latest stable Cloud Hypervisor release
+#   - Falls back to an older release when the host kernel is too old
+#     for the latest one (minimum read from upstream's README)
 #   - Validates CPU virtualization and KVM/TUN support
 #   - Grants KVM permissions via ACLs, kvm group, and udev rules
 #   - Validates the downloaded binary (ELF, architecture, static linking)
-#   - Skips the download when the latest version is already installed
+#   - Skips the download when the target or a newer version is already installed
 #   - Installs the official static Cloud Hypervisor binary globally
 #   - Provisions data directories for base images, instances, and snapshots
 #   - Confirms binary execution under both root and the target non-root user
@@ -73,7 +74,7 @@ if [[ "$EUID" -ne 0 ]]; then
     if command -v sudo >/dev/null 2>&1; then
         echo "Root privileges required. Re-running with sudo..."
         SCRIPT_PATH="$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")"
-        exec sudo --preserve-env=FORCE,GITHUB_TOKEN -- bash "$SCRIPT_PATH" "$@"
+        exec sudo --preserve-env=FORCE -- bash "$SCRIPT_PATH" "$@"
     else
         error "This script requires root privileges. Please execute using sudo."
     fi
@@ -116,7 +117,7 @@ chmod 700 "$INSTANCES_DIR"
 chmod 700 "$SNAPSHOTS_DIR"
 
 REPO="cloud-hypervisor/cloud-hypervisor"
-API_URL="https://api.github.com/repos/$REPO/releases/latest"
+RELEASES_URL="https://github.com/$REPO/releases"
 TMP_DIR=""
 
 cleanup() {
@@ -204,67 +205,148 @@ echo "    Release asset: $RELEASE_ASSET"
 TMP_DIR="$(mktemp -d)"
 chmod 700 "$TMP_DIR"
 
+# True when version $1 sorts after version $2 (e.g. 55.0 > 54.1)
+version_newer() {
+    [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" == "$1" ]]
+}
+
 # ------------------------------------------------------------
 # Find latest stable release
 # ------------------------------------------------------------
 
 echo "==> Finding latest Cloud Hypervisor release"
 
-RELEASE_JSON="$TMP_DIR/release.json"
+# github.com/<repo>/releases/latest redirects to the newest release that
+# is neither a draft nor a prerelease. Reading the redirect target needs
+# no API call, so there is no rate limit and no token.
+LATEST_URL="$(
+    curl -fsSL \
+        --retry 5 \
+        --retry-delay 2 \
+        --retry-all-errors \
+        -o /dev/null \
+        -w '%{url_effective}' \
+        "$RELEASES_URL/latest"
+)" || error "Could not reach $RELEASES_URL/latest."
 
-GITHUB_HEADERS=(
-    -H 'Accept: application/vnd.github+json'
-    -H 'X-GitHub-Api-Version: 2022-11-28'
-)
+LATEST_TAG="${LATEST_URL##*/}"
 
-if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    GITHUB_HEADERS+=(-H "Authorization: Bearer $GITHUB_TOKEN")
+[[ "$LATEST_TAG" =~ ^v[0-9]+(\.[0-9]+)*$ ]] \
+    || error "Unexpected latest-release redirect target: $LATEST_URL"
+
+LATEST_VERSION="${LATEST_TAG#v}"
+echo "    Latest release: $LATEST_TAG"
+
+# ------------------------------------------------------------
+# Host kernel
+#
+# Upstream states the supported host kernel in its README ("the minimum
+# supported host kernel version is X.Y"), and releases refuse to start
+# VMs on older kernels (v55.0 needs KVM_CAP_USER_MEMORY2 from Linux 6.8).
+# Read the minimum from the README at each release tag, so the check
+# follows upstream without a hardcoded value. When the host is too old
+# for the latest release, fall back to the newest one it supports.
+# ------------------------------------------------------------
+
+echo "==> Checking host kernel"
+
+HOST_KERNEL="$(uname -r)"
+HOST_KERNEL_LINE="$(grep -oE '^[0-9]+\.[0-9]+' <<<"$HOST_KERNEL" || true)"
+
+# Prints the minimum host kernel (e.g. 6.8) that release $1 documents,
+# or nothing when its README doesn't state one. Fails when the README
+# can't be fetched: guessing there could install a release that can't
+# run on this host.
+required_kernel() {
+    local readme
+    readme="$(
+        curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --max-time 30 \
+            "https://raw.githubusercontent.com/$REPO/$1/README.md"
+    )" || return 1
+    tr -s '[:space:]' ' ' <<<"$readme" \
+        | grep -oE 'host kernel version is [0-9]+\.[0-9]+' \
+        | head -n1 \
+        | grep -oE '[0-9]+\.[0-9]+$' \
+        || true
+}
+
+RELEASE_TAG="$LATEST_TAG"
+REQUIRED_KERNEL="$(required_kernel "$LATEST_TAG")" \
+    || error "Could not fetch the README for $LATEST_TAG to check the supported host kernel. Retry later."
+
+if [[ -z "$REQUIRED_KERNEL" || -z "$HOST_KERNEL_LINE" ]]; then
+    echo "    Note: the $LATEST_TAG README doesn't state a supported host kernel; skipping this check."
+elif ! version_newer "$REQUIRED_KERNEL" "$HOST_KERNEL_LINE"; then
+    echo "    Host kernel $HOST_KERNEL meets the minimum for $LATEST_TAG ($REQUIRED_KERNEL)"
+else
+    echo "    $LATEST_TAG needs host kernel $REQUIRED_KERNEL or newer; this host runs $HOST_KERNEL."
+    echo "    Looking for the newest release that supports this kernel"
+
+    # The releases feed lists the most recent releases; like the
+    # redirect above, it needs no API call.
+    CANDIDATE_TAGS="$(
+        curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "$RELEASES_URL.atom" \
+            | grep -oE '/releases/tag/v[0-9]+(\.[0-9]+)*"' \
+            | sed 's#.*/##; s/"$//' \
+            | sort -u -V -r
+    )" || error "Could not read the release list from $RELEASES_URL.atom."
+
+    FALLBACK_TAG=""
+    FALLBACK_KERNEL=""
+    for tag in $CANDIDATE_TAGS; do
+        version_newer "$LATEST_VERSION" "${tag#v}" || continue
+        candidate_kernel="$(required_kernel "$tag")" \
+            || error "Could not fetch the README for $tag to check the supported host kernel. Retry later."
+        [[ -n "$candidate_kernel" ]] || continue
+        if ! version_newer "$candidate_kernel" "$HOST_KERNEL_LINE"; then
+            FALLBACK_TAG="$tag"
+            FALLBACK_KERNEL="$candidate_kernel"
+            break
+        fi
+    done
+
+    [[ -n "$FALLBACK_TAG" ]] \
+        || error "No recent Cloud Hypervisor release supports host kernel $HOST_KERNEL. Upgrade the host kernel to $REQUIRED_KERNEL or newer."
+
+    RELEASE_TAG="$FALLBACK_TAG"
+    echo "    Using $RELEASE_TAG, which supports host kernel $FALLBACK_KERNEL or newer."
+    echo "    Upgrade the host kernel to get $LATEST_TAG and later releases."
 fi
-
-curl -fsSL \
-    --retry 5 \
-    --retry-delay 2 \
-    --retry-all-errors \
-    "${GITHUB_HEADERS[@]}" \
-    "$API_URL" \
-    -o "$RELEASE_JSON" \
-    || error "GitHub API request failed. If rate-limited, retry later or set GITHUB_TOKEN."
-
-RELEASE_TAG="$(
-    awk '
-        /"tag_name"[[:space:]]*:[[:space:]]*"/ {
-            tag = $0
-            sub(/^.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", tag)
-            sub(/".*$/, "", tag)
-            print tag
-            exit
-        }
-    ' "$RELEASE_JSON"
-)" || error "Could not determine latest Cloud Hypervisor release."
-
-[[ -n "$RELEASE_TAG" ]] \
-    || error "Release tag not found in GitHub API response."
 
 VERSION="${RELEASE_TAG#v}"
 
-[[ -n "$VERSION" ]] \
-    || error "Could not determine Cloud Hypervisor version from tag: $RELEASE_TAG"
+# ------------------------------------------------------------
+# Compare with the installed version
+# ------------------------------------------------------------
 
-echo "    Latest version: $VERSION"
-echo "    Release tag:   $RELEASE_TAG"
+echo "==> Checking installed version"
 
-# `cloud-hypervisor --version` prints e.g. "cloud-hypervisor v53.0"
+# `cloud-hypervisor --version` prints e.g. "cloud-hypervisor v55.0"
 INSTALLED_VERSION=""
 if [[ -x "$BIN_DIR/cloud-hypervisor" ]]; then
     INSTALLED_VERSION="$("$BIN_DIR/cloud-hypervisor" --version 2>/dev/null | awk '/^cloud-hypervisor / {print $NF; exit}')" || true
     INSTALLED_VERSION="${INSTALLED_VERSION#v}"
-    echo "    Installed version: ${INSTALLED_VERSION:-unknown}"
 fi
+echo "    Installed version: ${INSTALLED_VERSION:-none}"
+echo "    Target version:    $VERSION"
+
+# The version that ends up installed; changes only when we keep a newer build
+FINAL_VERSION="$VERSION"
 
 SKIP_DOWNLOAD=0
-if [[ "$INSTALLED_VERSION" == "$VERSION" && "${FORCE:-0}" != "1" ]]; then
-    SKIP_DOWNLOAD=1
-    echo "    Latest version already installed; skipping download (set FORCE=1 to reinstall)."
+if [[ -n "$INSTALLED_VERSION" && "${FORCE:-0}" != "1" ]]; then
+    if [[ "$INSTALLED_VERSION" == "$VERSION" ]]; then
+        SKIP_DOWNLOAD=1
+        echo "    Target version already installed; skipping download (set FORCE=1 to reinstall)."
+    elif version_newer "$INSTALLED_VERSION" "$LATEST_VERSION"; then
+        # Newer than the latest release, e.g. a source build or a backport
+        # release that GitHub marked as latest. Compared with the latest
+        # release rather than the target, so that after a kernel fallback
+        # an installed release this host can't run still gets replaced.
+        SKIP_DOWNLOAD=1
+        FINAL_VERSION="$INSTALLED_VERSION"
+        echo "    Installed version is newer than the latest release; keeping it (set FORCE=1 to replace it)."
+    fi
 fi
 
 # ------------------------------------------------------------
@@ -373,39 +455,13 @@ if [[ "$SKIP_DOWNLOAD" -eq 0 ]]; then
     ARCHIVE="$TMP_DIR/$RELEASE_ASSET"
 
     # ------------------------------------------------------------
-    # Find exact release asset URL
-    # ------------------------------------------------------------
-
-    echo "==> Finding release binary"
-
-    BINARY_URL="$(
-        awk -v name="$RELEASE_ASSET" '
-            /"name"[[:space:]]*:[[:space:]]*"/ {
-                cur_name = $0
-                sub(/^.*"name"[[:space:]]*:[[:space:]]*"/, "", cur_name)
-                sub(/".*$/, "", cur_name)
-                match_found = (cur_name == name)
-            }
-            match_found && /"browser_download_url"[[:space:]]*:[[:space:]]*"/ {
-                url = $0
-                sub(/^.*"browser_download_url"[[:space:]]*:[[:space:]]*"/, "", url)
-                sub(/".*$/, "", url)
-                print url
-                exit
-            }
-        ' "$RELEASE_JSON"
-    )"
-
-    [[ -n "$BINARY_URL" ]] \
-        || error "Could not find release asset '$RELEASE_ASSET'."
-
-    echo "    Asset: $RELEASE_ASSET"
-
-    # ------------------------------------------------------------
     # Download binary
     # ------------------------------------------------------------
 
+    BINARY_URL="$RELEASES_URL/download/$RELEASE_TAG/$RELEASE_ASSET"
+
     echo "==> Downloading Cloud Hypervisor"
+    echo "    URL: $BINARY_URL"
 
     curl -fL \
         --retry 5 \
@@ -413,7 +469,8 @@ if [[ "$SKIP_DOWNLOAD" -eq 0 ]]; then
         --retry-all-errors \
         --progress-bar \
         -o "$ARCHIVE" \
-        "$BINARY_URL"
+        "$BINARY_URL" \
+        || error "Could not download release asset '$RELEASE_ASSET' for $RELEASE_TAG."
 
     [[ -s "$ARCHIVE" ]] \
         || error "Downloaded Cloud Hypervisor binary is empty."
@@ -507,7 +564,7 @@ echo " Cloud Hypervisor installed successfully"
 echo "============================================================"
 echo
 echo "Architecture     : $ARCH"
-echo "Version          : $VERSION"
+echo "Version          : $FINAL_VERSION"
 echo "Kernel           : $(uname -r)"
 echo "KVM Status       : verified (read/write access configured)"
 echo "TUN/TAP          : verified"
@@ -517,3 +574,8 @@ echo "Base Images      : $BASE_IMAGES_DIR"
 echo "Instances        : $INSTANCES_DIR"
 echo "Snapshots        : $SNAPSHOTS_DIR"
 echo
+
+if [[ "$RELEASE_TAG" != "$LATEST_TAG" ]]; then
+    echo "Note: $LATEST_TAG needs host kernel $REQUIRED_KERNEL or newer (this host runs $HOST_KERNEL); upgrade the host kernel to get it."
+    echo
+fi

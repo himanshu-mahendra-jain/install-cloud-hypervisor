@@ -29,7 +29,7 @@ If run as a non-root user with `sudo` available, the installer re-executes itsel
 
 The binary is installed to `/usr/local/bin/cloud-hypervisor` (`root:root`, `0755`), so it is on the normal `PATH`. Verify with `cloud-hypervisor --version`. When started from a non-root session, the installer also runs the installed binary as the detected target user.
 
-The installer is safe to re-run. Each run verifies the Debian-based host, installs missing dependencies, detects the architecture, looks up the latest stable release, configures KVM permissions, ensures the data directories exist, and tests execution. The binary is downloaded and replaced only when a newer release exists (`FORCE=1` reinstalls anyway); the new binary is swapped in atomically. Set `GITHUB_TOKEN` to avoid GitHub API rate limits.
+The installer is safe to re-run. Each run verifies the Debian-based host, installs missing dependencies, detects the architecture, looks up the latest stable release, configures KVM permissions, ensures the data directories exist, and tests execution. The binary is downloaded and replaced only when a newer release exists, and an installed version newer than the latest release (a source build, say) is kept; `FORCE=1` reinstalls anyway. The new binary is swapped in atomically. Each release's README states a minimum host kernel, and a release can refuse to start VMs on an older kernel (v55.0 does). If the host is too old for the latest release, the installer installs the newest recent release that supports it and says so; if none does, it stops. The latest release is found through the `github.com/cloud-hypervisor/cloud-hypervisor/releases/latest` redirect, so no GitHub API calls or token are needed.
 
 ## Data Directories
 
@@ -84,9 +84,9 @@ The script re-executes itself with `sudo` when necessary and installs missing pa
 
 **Root filesystem.** On first run the demo reads the Alpine CDN's `latest-stable` release index to find the newest minirootfs, downloads it and its `.sha256` to a temporary directory, verifies it with `sha256sum -c`, and extracts it into the ext4 image, mounted via `LABEL=alpine-root / ext4 defaults 0 1`. An existing disk is detected and reused without downloading anything, so filesystem state persists across runs while the VM process is recreated each time. The `apk` repositories always match the installed Alpine release.
 
-**Kernel.** Instead of Alpine's `linux-virt`, the demo builds a kernel from the newest `ch-release-v*` tag of the [Cloud Hypervisor Linux tree](https://github.com/cloud-hypervisor/linux) using `ch_defconfig`, and checks that virtio PCI, block, net, and ext4 are built in, so no initramfs is needed. Each run checks for a newer tag: the kernel is rebuilt only when one exists, reusing the retained source tree for incremental builds.
+**Kernel.** Instead of Alpine's `linux-virt`, the demo builds a kernel from the newest `ch-release-v*` tag of the [Cloud Hypervisor Linux tree](https://github.com/cloud-hypervisor/linux) using `ch_defconfig`, and checks that virtio PCI, block, net, virtio-mem and ext4 are built in, so no initramfs is needed. Each run checks for a newer tag: the kernel is rebuilt only when one exists, reusing the retained source tree for incremental builds.
 
-**VM configuration.** CPU boot=1, max=4; memory 256 MiB initial with 2 GiB hotplug; the 100 MiB disk; a TAP interface on 192.168.100.0/24; serial on tty; console disabled; no firmware. Kernel command line:
+**VM configuration.** CPU boot=1, max=4; memory 256 MiB initial with 2 GiB hotplug through virtio-mem; the 100 MiB disk; a TAP interface on 192.168.100.0/24; serial on tty; console disabled; no firmware. Kernel command line:
 
 ```text
 console=ttyS0,115200 root=/dev/vda rootfstype=ext4 rw init=/sbin/init
