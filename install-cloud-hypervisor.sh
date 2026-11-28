@@ -34,17 +34,19 @@ set -euo pipefail
 #   acl, ca-certificates, curl, file
 #
 # Optional environment variables:
-#   FORCE=1          reinstall even if the latest or a newer version is already installed
+#   FORCE=1          reinstall even if the target or a newer version is already installed
 #
 # The installer:
 #   - Enforces root execution (auto-elevates via sudo if needed)
 #   - Identifies initiating non-root user to configure KVM access
 #   - Automatically installs missing system packages via apt
 #   - Resolves and downloads the latest stable Cloud Hypervisor release
+#   - Falls back to an older release when the host kernel is too old
+#     for the latest one (minimum read from upstream's README)
 #   - Validates CPU virtualization and KVM/TUN support
 #   - Grants KVM permissions via ACLs, kvm group, and udev rules
 #   - Validates the downloaded binary (ELF, architecture, static linking)
-#   - Skips the download when the latest or a newer version is already installed
+#   - Skips the download when the target or a newer version is already installed
 #   - Installs the official static Cloud Hypervisor binary globally
 #   - Provisions data directories for base images, instances, and snapshots
 #   - Confirms binary execution under both root and the target non-root user
@@ -203,6 +205,11 @@ echo "    Release asset: $RELEASE_ASSET"
 TMP_DIR="$(mktemp -d)"
 chmod 700 "$TMP_DIR"
 
+# True when version $1 sorts after version $2 (e.g. 55.0 > 54.1)
+version_newer() {
+    [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" == "$1" ]]
+}
+
 # ------------------------------------------------------------
 # Find latest stable release
 # ------------------------------------------------------------
@@ -222,28 +229,98 @@ LATEST_URL="$(
         "$RELEASES_URL/latest"
 )" || error "Could not reach $RELEASES_URL/latest."
 
-RELEASE_TAG="${LATEST_URL##*/}"
+LATEST_TAG="${LATEST_URL##*/}"
 
-[[ "$RELEASE_TAG" =~ ^v[0-9]+(\.[0-9]+)*$ ]] \
+[[ "$LATEST_TAG" =~ ^v[0-9]+(\.[0-9]+)*$ ]] \
     || error "Unexpected latest-release redirect target: $LATEST_URL"
+
+LATEST_VERSION="${LATEST_TAG#v}"
+echo "    Latest release: $LATEST_TAG"
+
+# ------------------------------------------------------------
+# Host kernel
+#
+# Upstream states the supported host kernel in its README ("the minimum
+# supported host kernel version is X.Y"), and releases refuse to start
+# VMs on older kernels (v55.0 needs KVM_CAP_USER_MEMORY2 from Linux 6.8).
+# Read the minimum from the README at each release tag, so the check
+# follows upstream without a hardcoded value. When the host is too old
+# for the latest release, fall back to the newest one it supports.
+# ------------------------------------------------------------
+
+echo "==> Checking host kernel"
+
+HOST_KERNEL="$(uname -r)"
+HOST_KERNEL_LINE="$(grep -oE '^[0-9]+\.[0-9]+' <<<"$HOST_KERNEL" || true)"
+
+# Prints the minimum host kernel (e.g. 6.8) that release $1 documents,
+# or nothing when the README can't be fetched or parsed.
+required_kernel() {
+    curl -fsSL --retry 2 --max-time 20 \
+        "https://raw.githubusercontent.com/$REPO/$1/README.md" 2>/dev/null \
+        | tr -s '[:space:]' ' ' \
+        | grep -oE 'host kernel version is [0-9]+\.[0-9]+' \
+        | head -n1 \
+        | grep -oE '[0-9]+\.[0-9]+$' \
+        || true
+}
+
+RELEASE_TAG="$LATEST_TAG"
+REQUIRED_KERNEL="$(required_kernel "$LATEST_TAG")"
+
+if [[ -z "$REQUIRED_KERNEL" || -z "$HOST_KERNEL_LINE" ]]; then
+    echo "    Note: could not read the supported host kernel for $LATEST_TAG; skipping this check."
+elif ! version_newer "$REQUIRED_KERNEL" "$HOST_KERNEL_LINE"; then
+    echo "    Host kernel $HOST_KERNEL meets the minimum for $LATEST_TAG ($REQUIRED_KERNEL)"
+else
+    echo "    $LATEST_TAG needs host kernel $REQUIRED_KERNEL or newer; this host runs $HOST_KERNEL."
+    echo "    Looking for the newest release that supports this kernel"
+
+    # The releases feed lists the most recent releases; like the
+    # redirect above, it needs no API call.
+    CANDIDATE_TAGS="$(
+        curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "$RELEASES_URL.atom" \
+            | grep -oE '/releases/tag/v[0-9]+(\.[0-9]+)*"' \
+            | sed 's#.*/##; s/"$//' \
+            | sort -u -V -r
+    )" || error "Could not read the release list from $RELEASES_URL.atom."
+
+    FALLBACK_TAG=""
+    for tag in $CANDIDATE_TAGS; do
+        version_newer "$LATEST_VERSION" "${tag#v}" || continue
+        candidate_kernel="$(required_kernel "$tag")"
+        [[ -n "$candidate_kernel" ]] || continue
+        if ! version_newer "$candidate_kernel" "$HOST_KERNEL_LINE"; then
+            FALLBACK_TAG="$tag"
+            REQUIRED_KERNEL="$candidate_kernel"
+            break
+        fi
+    done
+
+    [[ -n "$FALLBACK_TAG" ]] \
+        || error "No recent Cloud Hypervisor release supports host kernel $HOST_KERNEL. Upgrade the host kernel to $REQUIRED_KERNEL or newer."
+
+    RELEASE_TAG="$FALLBACK_TAG"
+    echo "    Using $RELEASE_TAG, which supports host kernel $REQUIRED_KERNEL or newer."
+    echo "    Upgrade the host kernel to get $LATEST_TAG and later releases."
+fi
 
 VERSION="${RELEASE_TAG#v}"
 
-echo "    Latest version: $VERSION"
-echo "    Release tag:   $RELEASE_TAG"
+# ------------------------------------------------------------
+# Compare with the installed version
+# ------------------------------------------------------------
 
-# `cloud-hypervisor --version` prints e.g. "cloud-hypervisor v53.0"
+echo "==> Checking installed version"
+
+# `cloud-hypervisor --version` prints e.g. "cloud-hypervisor v55.0"
 INSTALLED_VERSION=""
 if [[ -x "$BIN_DIR/cloud-hypervisor" ]]; then
     INSTALLED_VERSION="$("$BIN_DIR/cloud-hypervisor" --version 2>/dev/null | awk '/^cloud-hypervisor / {print $NF; exit}')" || true
     INSTALLED_VERSION="${INSTALLED_VERSION#v}"
-    echo "    Installed version: ${INSTALLED_VERSION:-unknown}"
 fi
-
-# True when version $1 sorts after version $2 (e.g. 55.0 > 54.1)
-version_newer() {
-    [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" == "$1" ]]
-}
+echo "    Installed version: ${INSTALLED_VERSION:-none}"
+echo "    Target version:    $VERSION"
 
 # The version that ends up installed; changes only when we keep a newer build
 FINAL_VERSION="$VERSION"
@@ -252,9 +329,12 @@ SKIP_DOWNLOAD=0
 if [[ -n "$INSTALLED_VERSION" && "${FORCE:-0}" != "1" ]]; then
     if [[ "$INSTALLED_VERSION" == "$VERSION" ]]; then
         SKIP_DOWNLOAD=1
-        echo "    Latest version already installed; skipping download (set FORCE=1 to reinstall)."
-    elif version_newer "$INSTALLED_VERSION" "$VERSION"; then
-        # e.g. a source build, or a backport release that GitHub marked as latest
+        echo "    Target version already installed; skipping download (set FORCE=1 to reinstall)."
+    elif version_newer "$INSTALLED_VERSION" "$LATEST_VERSION"; then
+        # Newer than the latest release, e.g. a source build or a backport
+        # release that GitHub marked as latest. Compared with the latest
+        # release rather than the target, so that after a kernel fallback
+        # an installed release this host can't run still gets replaced.
         SKIP_DOWNLOAD=1
         FINAL_VERSION="$INSTALLED_VERSION"
         echo "    Installed version is newer than the latest release; keeping it (set FORCE=1 to replace it)."
@@ -486,3 +566,8 @@ echo "Base Images      : $BASE_IMAGES_DIR"
 echo "Instances        : $INSTANCES_DIR"
 echo "Snapshots        : $SNAPSHOTS_DIR"
 echo
+
+if [[ "$RELEASE_TAG" != "$LATEST_TAG" ]]; then
+    echo "Note: $LATEST_TAG needs host kernel newer than $HOST_KERNEL; upgrade the host kernel to get it."
+    echo
+fi
