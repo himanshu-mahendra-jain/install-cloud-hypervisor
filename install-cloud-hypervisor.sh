@@ -254,11 +254,16 @@ HOST_KERNEL="$(uname -r)"
 HOST_KERNEL_LINE="$(grep -oE '^[0-9]+\.[0-9]+' <<<"$HOST_KERNEL" || true)"
 
 # Prints the minimum host kernel (e.g. 6.8) that release $1 documents,
-# or nothing when the README can't be fetched or parsed.
+# or nothing when its README doesn't state one. Fails when the README
+# can't be fetched: guessing there could install a release that can't
+# run on this host.
 required_kernel() {
-    curl -fsSL --retry 2 --max-time 20 \
-        "https://raw.githubusercontent.com/$REPO/$1/README.md" 2>/dev/null \
-        | tr -s '[:space:]' ' ' \
+    local readme
+    readme="$(
+        curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --max-time 30 \
+            "https://raw.githubusercontent.com/$REPO/$1/README.md"
+    )" || return 1
+    tr -s '[:space:]' ' ' <<<"$readme" \
         | grep -oE 'host kernel version is [0-9]+\.[0-9]+' \
         | head -n1 \
         | grep -oE '[0-9]+\.[0-9]+$' \
@@ -266,10 +271,11 @@ required_kernel() {
 }
 
 RELEASE_TAG="$LATEST_TAG"
-REQUIRED_KERNEL="$(required_kernel "$LATEST_TAG")"
+REQUIRED_KERNEL="$(required_kernel "$LATEST_TAG")" \
+    || error "Could not fetch the README for $LATEST_TAG to check the supported host kernel. Retry later."
 
 if [[ -z "$REQUIRED_KERNEL" || -z "$HOST_KERNEL_LINE" ]]; then
-    echo "    Note: could not read the supported host kernel for $LATEST_TAG; skipping this check."
+    echo "    Note: the $LATEST_TAG README doesn't state a supported host kernel; skipping this check."
 elif ! version_newer "$REQUIRED_KERNEL" "$HOST_KERNEL_LINE"; then
     echo "    Host kernel $HOST_KERNEL meets the minimum for $LATEST_TAG ($REQUIRED_KERNEL)"
 else
@@ -288,7 +294,8 @@ else
     FALLBACK_TAG=""
     for tag in $CANDIDATE_TAGS; do
         version_newer "$LATEST_VERSION" "${tag#v}" || continue
-        candidate_kernel="$(required_kernel "$tag")"
+        candidate_kernel="$(required_kernel "$tag")" \
+            || error "Could not fetch the README for $tag to check the supported host kernel. Retry later."
         [[ -n "$candidate_kernel" ]] || continue
         if ! version_newer "$candidate_kernel" "$HOST_KERNEL_LINE"; then
             FALLBACK_TAG="$tag"
