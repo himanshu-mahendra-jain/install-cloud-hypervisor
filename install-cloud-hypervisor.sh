@@ -34,7 +34,7 @@ set -euo pipefail
 #   acl, ca-certificates, curl, file
 #
 # Optional environment variables:
-#   FORCE=1          reinstall even if the latest version is already installed
+#   FORCE=1          reinstall even if the latest or a newer version is already installed
 #
 # The installer:
 #   - Enforces root execution (auto-elevates via sudo if needed)
@@ -44,7 +44,7 @@ set -euo pipefail
 #   - Validates CPU virtualization and KVM/TUN support
 #   - Grants KVM permissions via ACLs, kvm group, and udev rules
 #   - Validates the downloaded binary (ELF, architecture, static linking)
-#   - Skips the download when the latest version is already installed
+#   - Skips the download when the latest or a newer version is already installed
 #   - Installs the official static Cloud Hypervisor binary globally
 #   - Provisions data directories for base images, instances, and snapshots
 #   - Confirms binary execution under both root and the target non-root user
@@ -240,10 +240,25 @@ if [[ -x "$BIN_DIR/cloud-hypervisor" ]]; then
     echo "    Installed version: ${INSTALLED_VERSION:-unknown}"
 fi
 
+# True when version $1 sorts after version $2 (e.g. 55.0 > 54.1)
+version_newer() {
+    [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" == "$1" ]]
+}
+
+# The version that ends up installed; changes only when we keep a newer build
+FINAL_VERSION="$VERSION"
+
 SKIP_DOWNLOAD=0
-if [[ "$INSTALLED_VERSION" == "$VERSION" && "${FORCE:-0}" != "1" ]]; then
-    SKIP_DOWNLOAD=1
-    echo "    Latest version already installed; skipping download (set FORCE=1 to reinstall)."
+if [[ -n "$INSTALLED_VERSION" && "${FORCE:-0}" != "1" ]]; then
+    if [[ "$INSTALLED_VERSION" == "$VERSION" ]]; then
+        SKIP_DOWNLOAD=1
+        echo "    Latest version already installed; skipping download (set FORCE=1 to reinstall)."
+    elif version_newer "$INSTALLED_VERSION" "$VERSION"; then
+        # e.g. a source build, or a backport release that GitHub marked as latest
+        SKIP_DOWNLOAD=1
+        FINAL_VERSION="$INSTALLED_VERSION"
+        echo "    Installed version is newer than the latest release; keeping it (set FORCE=1 to replace it)."
+    fi
 fi
 
 # ------------------------------------------------------------
@@ -461,7 +476,7 @@ echo " Cloud Hypervisor installed successfully"
 echo "============================================================"
 echo
 echo "Architecture     : $ARCH"
-echo "Version          : $VERSION"
+echo "Version          : $FINAL_VERSION"
 echo "Kernel           : $(uname -r)"
 echo "KVM Status       : verified (read/write access configured)"
 echo "TUN/TAP          : verified"

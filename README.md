@@ -29,7 +29,7 @@ If run as a non-root user with `sudo` available, the installer re-executes itsel
 
 The binary is installed to `/usr/local/bin/cloud-hypervisor` (`root:root`, `0755`), so it is on the normal `PATH`. Verify with `cloud-hypervisor --version`. When started from a non-root session, the installer also runs the installed binary as the detected target user.
 
-The installer is safe to re-run. Each run verifies the Debian-based host, installs missing dependencies, detects the architecture, looks up the latest stable release, configures KVM permissions, ensures the data directories exist, and tests execution. The binary is downloaded and replaced only when a newer release exists (`FORCE=1` reinstalls anyway); the new binary is swapped in atomically. The latest release is found through the `github.com/cloud-hypervisor/cloud-hypervisor/releases/latest` redirect, so no GitHub API calls or token are needed.
+The installer is safe to re-run. Each run verifies the Debian-based host, installs missing dependencies, detects the architecture, looks up the latest stable release, configures KVM permissions, ensures the data directories exist, and tests execution. The binary is downloaded and replaced only when a newer release exists, and an installed version newer than the latest release (a source build, say) is kept; `FORCE=1` reinstalls anyway. The new binary is swapped in atomically. The latest release is found through the `github.com/cloud-hypervisor/cloud-hypervisor/releases/latest` redirect, so no GitHub API calls or token are needed.
 
 ## Data Directories
 
