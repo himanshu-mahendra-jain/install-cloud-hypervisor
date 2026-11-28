@@ -35,7 +35,6 @@ set -euo pipefail
 #
 # Optional environment variables:
 #   FORCE=1          reinstall even if the latest version is already installed
-#   GITHUB_TOKEN=... authenticate GitHub API requests (avoids rate limits)
 #
 # The installer:
 #   - Enforces root execution (auto-elevates via sudo if needed)
@@ -73,7 +72,7 @@ if [[ "$EUID" -ne 0 ]]; then
     if command -v sudo >/dev/null 2>&1; then
         echo "Root privileges required. Re-running with sudo..."
         SCRIPT_PATH="$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")"
-        exec sudo --preserve-env=FORCE,GITHUB_TOKEN -- bash "$SCRIPT_PATH" "$@"
+        exec sudo --preserve-env=FORCE -- bash "$SCRIPT_PATH" "$@"
     else
         error "This script requires root privileges. Please execute using sudo."
     fi
@@ -116,7 +115,7 @@ chmod 700 "$INSTANCES_DIR"
 chmod 700 "$SNAPSHOTS_DIR"
 
 REPO="cloud-hypervisor/cloud-hypervisor"
-API_URL="https://api.github.com/repos/$REPO/releases/latest"
+RELEASES_URL="https://github.com/$REPO/releases"
 TMP_DIR=""
 
 cleanup() {
@@ -210,45 +209,25 @@ chmod 700 "$TMP_DIR"
 
 echo "==> Finding latest Cloud Hypervisor release"
 
-RELEASE_JSON="$TMP_DIR/release.json"
+# github.com/<repo>/releases/latest redirects to the newest release that
+# is neither a draft nor a prerelease. Reading the redirect target needs
+# no API call, so there is no rate limit and no token.
+LATEST_URL="$(
+    curl -fsSL \
+        --retry 5 \
+        --retry-delay 2 \
+        --retry-all-errors \
+        -o /dev/null \
+        -w '%{url_effective}' \
+        "$RELEASES_URL/latest"
+)" || error "Could not reach $RELEASES_URL/latest."
 
-GITHUB_HEADERS=(
-    -H 'Accept: application/vnd.github+json'
-    -H 'X-GitHub-Api-Version: 2022-11-28'
-)
+RELEASE_TAG="${LATEST_URL##*/}"
 
-if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    GITHUB_HEADERS+=(-H "Authorization: Bearer $GITHUB_TOKEN")
-fi
-
-curl -fsSL \
-    --retry 5 \
-    --retry-delay 2 \
-    --retry-all-errors \
-    "${GITHUB_HEADERS[@]}" \
-    "$API_URL" \
-    -o "$RELEASE_JSON" \
-    || error "GitHub API request failed. If rate-limited, retry later or set GITHUB_TOKEN."
-
-RELEASE_TAG="$(
-    awk '
-        /"tag_name"[[:space:]]*:[[:space:]]*"/ {
-            tag = $0
-            sub(/^.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", tag)
-            sub(/".*$/, "", tag)
-            print tag
-            exit
-        }
-    ' "$RELEASE_JSON"
-)" || error "Could not determine latest Cloud Hypervisor release."
-
-[[ -n "$RELEASE_TAG" ]] \
-    || error "Release tag not found in GitHub API response."
+[[ "$RELEASE_TAG" =~ ^v[0-9]+(\.[0-9]+)*$ ]] \
+    || error "Unexpected latest-release redirect target: $LATEST_URL"
 
 VERSION="${RELEASE_TAG#v}"
-
-[[ -n "$VERSION" ]] \
-    || error "Could not determine Cloud Hypervisor version from tag: $RELEASE_TAG"
 
 echo "    Latest version: $VERSION"
 echo "    Release tag:   $RELEASE_TAG"
@@ -373,39 +352,13 @@ if [[ "$SKIP_DOWNLOAD" -eq 0 ]]; then
     ARCHIVE="$TMP_DIR/$RELEASE_ASSET"
 
     # ------------------------------------------------------------
-    # Find exact release asset URL
-    # ------------------------------------------------------------
-
-    echo "==> Finding release binary"
-
-    BINARY_URL="$(
-        awk -v name="$RELEASE_ASSET" '
-            /"name"[[:space:]]*:[[:space:]]*"/ {
-                cur_name = $0
-                sub(/^.*"name"[[:space:]]*:[[:space:]]*"/, "", cur_name)
-                sub(/".*$/, "", cur_name)
-                match_found = (cur_name == name)
-            }
-            match_found && /"browser_download_url"[[:space:]]*:[[:space:]]*"/ {
-                url = $0
-                sub(/^.*"browser_download_url"[[:space:]]*:[[:space:]]*"/, "", url)
-                sub(/".*$/, "", url)
-                print url
-                exit
-            }
-        ' "$RELEASE_JSON"
-    )"
-
-    [[ -n "$BINARY_URL" ]] \
-        || error "Could not find release asset '$RELEASE_ASSET'."
-
-    echo "    Asset: $RELEASE_ASSET"
-
-    # ------------------------------------------------------------
     # Download binary
     # ------------------------------------------------------------
 
+    BINARY_URL="$RELEASES_URL/download/$RELEASE_TAG/$RELEASE_ASSET"
+
     echo "==> Downloading Cloud Hypervisor"
+    echo "    URL: $BINARY_URL"
 
     curl -fL \
         --retry 5 \
@@ -413,7 +366,8 @@ if [[ "$SKIP_DOWNLOAD" -eq 0 ]]; then
         --retry-all-errors \
         --progress-bar \
         -o "$ARCHIVE" \
-        "$BINARY_URL"
+        "$BINARY_URL" \
+        || error "Could not download release asset '$RELEASE_ASSET' for $RELEASE_TAG."
 
     [[ -s "$ARCHIVE" ]] \
         || error "Downloaded Cloud Hypervisor binary is empty."
