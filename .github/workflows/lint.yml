@@ -1,0 +1,24 @@
+name: Lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # No later step uses git, so the checkout does not leave the job's token
+      # in the git configuration.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # GitHub's Ubuntu runners come with shellcheck installed.
+      - name: Lint with shellcheck
+        run: shellcheck install-cloud-hypervisor.sh cloud-hypervisor-demo-alpine.sh

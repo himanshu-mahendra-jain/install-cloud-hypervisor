@@ -2,67 +2,26 @@
 set -euo pipefail
 
 # ============================================================
-# Cloud Hypervisor Unattended Installer (Debian and derivatives)
+# Cloud Hypervisor Unattended Installer
 #
-# Installs the latest official Cloud Hypervisor release on
-# the latest Debian or a Debian derivative (e.g. Ubuntu).
-#
-# Target System:
-#   Debian or a Debian derivative (e.g. Ubuntu)
-#   x86_64 / aarch64
-#   Hardware virtualization enabled (/dev/kvm)
-#
-# Global Binary Path:
-#   /usr/local/bin/cloud-hypervisor  755 (root:root)
-#
-# System Data Directories:
-#   /var/lib/cloud-hypervisor-data
-#   /var/lib/cloud-hypervisor-data/base
-#   /var/lib/cloud-hypervisor-data/instances
-#   /var/lib/cloud-hypervisor-data/snapshots
-#
-# Installs:
-#   Cloud Hypervisor
-#
-# Requirements:
-#   Linux
-#   Root privileges (or sudo)
-#   Hardware virtualization enabled (VT-x / AMD-V / Nested KVM)
-#   /dev/kvm character device
-#
-# Managed Package Dependencies:
-#   acl, ca-certificates, curl, file
+# Installs the latest stable Cloud Hypervisor release that the
+# host kernel supports, on the latest Debian or a Debian
+# derivative such as Ubuntu, x86_64 or aarch64. README.md
+# describes each step.
 #
 # Optional environment variables:
-#   FORCE=1          reinstall even if the target or a newer version is already installed
-#
-# The installer:
-#   - Enforces root execution (auto-elevates via sudo if needed)
-#   - Identifies initiating non-root user to configure KVM access
-#   - Automatically installs missing system packages via apt
-#   - Resolves and downloads the latest stable Cloud Hypervisor release
-#   - Falls back to an older release when the host kernel is too old
-#     for the latest one (minimum read from upstream's README)
-#   - Validates CPU virtualization and KVM/TUN support
-#   - Grants KVM permissions via ACLs, kvm group, and udev rules
-#   - Validates the downloaded binary (ELF, architecture, static linking)
-#   - Skips the download when the target or a newer version is already installed
-#   - Installs the official static Cloud Hypervisor binary globally
-#   - Provisions data directories for base images, instances, and snapshots
-#   - Confirms binary execution under both root and the target non-root user
-#
-# Notes:
-#   Cloud Hypervisor's official README recommends pre-built static
-#   binaries for normal installation. The current release assets use
-#   cloud-hypervisor-static for x86-64 and
-#   cloud-hypervisor-static-aarch64 for AArch64.
-#
+#   FORCE=1           reinstall even when the target version or
+#                     a newer one is already installed
+#   TARGET_USER=name  the non-root user who gets KVM access
+#                     (default: the user who ran sudo)
 # ============================================================
 
 error() {
-    echo
-    echo "ERROR: $*"
-    echo
+    {
+        echo
+        echo "ERROR: $*"
+        echo
+    } >&2
     exit 1
 }
 
@@ -74,19 +33,22 @@ if [[ "$EUID" -ne 0 ]]; then
     if command -v sudo >/dev/null 2>&1; then
         echo "Root privileges required. Re-running with sudo..."
         SCRIPT_PATH="$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")"
-        exec sudo --preserve-env=FORCE -- bash "$SCRIPT_PATH" "$@"
+        exec sudo --preserve-env=FORCE,TARGET_USER -- bash "$SCRIPT_PATH" "$@"
     else
-        error "This script requires root privileges. Please execute using sudo."
+        error "This script needs root privileges, and sudo was not found. Run it as root."
     fi
 fi
 
-# Detect actual target user (allows environment/CLI override, falls back safely)
+# groupadd, usermod and modprobe are in the sbin directories, which root's
+# PATH lacks after a plain `su` on Debian.
+PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
+
+# The non-root user who gets KVM access. Defaults to the user who ran sudo;
+# the TARGET_USER environment variable names another account.
 TARGET_USER="${TARGET_USER:-${SUDO_USER:-$(id -un)}}"
 
-TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
-[[ -n "$TARGET_HOME" && -d "$TARGET_HOME" ]] || TARGET_HOME="$HOME"
-
-TARGET_GROUP="$(id -gn "$TARGET_USER")"
+id -u "$TARGET_USER" >/dev/null 2>&1 \
+    || error "User '$TARGET_USER' does not exist. Set TARGET_USER to an existing account."
 
 run_as_target() {
     if [[ "$TARGET_USER" == "root" ]]; then
@@ -98,6 +60,12 @@ run_as_target() {
     fi
 }
 
+# Two runs at the same time would write the same staged binary, and each
+# would remove the other's on exit. The lock is taken before the exit trap
+# is set, so a run that is refused here removes nothing.
+exec 9>/run/install-cloud-hypervisor.lock
+flock -n 9 || error "Another run of this installer is in progress."
+
 # ------------------------------------------------------------
 # Paths
 # ------------------------------------------------------------
@@ -108,22 +76,29 @@ BASE_IMAGES_DIR="$DATA_ROOT/base"
 INSTANCES_DIR="$DATA_ROOT/instances"
 SNAPSHOTS_DIR="$DATA_ROOT/snapshots"
 
-mkdir -p "$BASE_IMAGES_DIR" "$INSTANCES_DIR" "$SNAPSHOTS_DIR"
-chown root:root "$DATA_ROOT" "$BASE_IMAGES_DIR" "$INSTANCES_DIR" "$SNAPSHOTS_DIR"
-
-chmod 755 "$DATA_ROOT"
-chmod 755 "$BASE_IMAGES_DIR"
-chmod 700 "$INSTANCES_DIR"
-chmod 700 "$SNAPSHOTS_DIR"
-
 REPO="cloud-hypervisor/cloud-hypervisor"
 RELEASES_URL="https://github.com/$REPO/releases"
+
+# Every request is limited to HTTPS, redirects included. The digest that
+# the download is compared with comes from GitHub, as the download does,
+# so TLS is what protects both in transit. Without the connection timeout,
+# a server that does not answer holds each attempt for about two minutes.
+CURL=(curl -fL --proto '=https' --connect-timeout 20 --retry-delay 2 --retry-all-errors)
+
 TMP_DIR=""
+
+# The downloaded binary is staged here, next to its final path, so that
+# moving it into place is an atomic rename on the same filesystem.
+STAGED_BINARY="$BIN_DIR/.cloud-hypervisor.new"
 
 cleanup() {
     if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
         rm -rf -- "$TMP_DIR"
     fi
+
+    # The staged binary exists at exit only when the install stopped
+    # before the rename.
+    rm -f -- "$STAGED_BINARY"
 }
 
 trap cleanup EXIT
@@ -145,8 +120,8 @@ else
     error "Cannot detect operating system (/etc/os-release missing)."
 fi
 
-# Only what the installer itself needs; the Alpine demo installs
-# its own kernel build and networking dependencies.
+# The installer needs only these packages. The Alpine demo installs its
+# own build and networking packages.
 REQUIRED_PACKAGES=(
     acl
     ca-certificates
@@ -154,11 +129,18 @@ REQUIRED_PACKAGES=(
     file
 )
 
+# Succeeds when package $1 is installed. The exit status of `dpkg -s` does
+# not tell, because it is also zero for a removed package whose
+# configuration files are still on the host.
+package_installed() {
+    dpkg-query -W -f='${db:Status-Status}\n' "$1" 2>/dev/null | grep -qx installed
+}
+
 if command -v apt-get >/dev/null 2>&1; then
     MISSING_PACKAGES=()
 
     for pkg in "${REQUIRED_PACKAGES[@]}"; do
-        if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+        if ! package_installed "$pkg"; then
             MISSING_PACKAGES+=("$pkg")
         fi
     done
@@ -166,13 +148,17 @@ if command -v apt-get >/dev/null 2>&1; then
     if [[ "${#MISSING_PACKAGES[@]}" -gt 0 ]]; then
         echo "    Installing missing packages: ${MISSING_PACKAGES[*]}"
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update
-        apt-get install -y "${MISSING_PACKAGES[@]}"
+
+        # apt-get runs without the lock's descriptor, because a service
+        # that a package starts would inherit it and keep the lock after
+        # this script has exited.
+        apt-get update 9>&-
+        apt-get install -y "${MISSING_PACKAGES[@]}" 9>&-
     else
         echo "    All required packages are already installed"
     fi
 else
-    error "apt-get is required on the supported Debian-based host."
+    error "apt-get was not found. This script needs a Debian-based host that uses apt."
 fi
 
 # ------------------------------------------------------------
@@ -191,12 +177,44 @@ case "$(uname -m)" in
         RELEASE_ASSET="cloud-hypervisor-static-aarch64"
         ;;
     *)
-        error "Unsupported architecture: $(uname -m). Cloud Hypervisor's main supported host architectures are x86-64 and AArch64."
+        error "Unsupported architecture: $(uname -m). This installer supports x86_64 and aarch64."
         ;;
 esac
 
 echo "    Architecture: $ARCH"
 echo "    Release asset: $RELEASE_ASSET"
+
+# ------------------------------------------------------------
+# KVM / virtualization
+# ------------------------------------------------------------
+
+echo "==> Checking KVM and CPU virtualization"
+
+if [[ "$ARCH" == "x86_64" ]] && ! grep -qE -m1 '(vmx|svm)' /proc/cpuinfo; then
+    error "Hardware virtualization (VT-x/AMD-V) is disabled or not supported by the CPU."
+fi
+
+if [[ ! -e /dev/kvm ]]; then
+    error "/dev/kvm does not exist. Ensure virtualization is enabled and the KVM kernel module is loaded."
+fi
+
+if [[ ! -c /dev/kvm ]]; then
+    error "/dev/kvm exists but is not a character device."
+fi
+
+# ------------------------------------------------------------
+# TUN/TAP
+# ------------------------------------------------------------
+
+echo "==> Checking TUN/TAP support"
+
+if [[ ! -c /dev/net/tun ]]; then
+    modprobe tun 2>/dev/null || true
+
+    if [[ ! -c /dev/net/tun ]]; then
+        error "/dev/net/tun is missing. TAP networking will not work."
+    fi
+fi
 
 # ------------------------------------------------------------
 # Temporary directory
@@ -205,9 +223,26 @@ echo "    Release asset: $RELEASE_ASSET"
 TMP_DIR="$(mktemp -d)"
 chmod 700 "$TMP_DIR"
 
-# True when version $1 sorts after version $2 (e.g. 55.0 > 54.1)
+# ------------------------------------------------------------
+# Version helpers
+# ------------------------------------------------------------
+
+# Succeeds when version $1 sorts after version $2, e.g. 55.0 after 54.1.
 version_newer() {
     [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" == "$1" ]]
+}
+
+# Prints the version that the Cloud Hypervisor binary $1 reports, without
+# the leading "v" (`--version` prints e.g. "cloud-hypervisor v55.0").
+# Prints nothing when the binary can't run or exits with an error, because
+# a binary that prints its version and then fails is not a working one.
+# The binary runs as the target user: asking for a version needs no
+# privileges, and the file can be one that was downloaded a moment ago.
+reported_version() {
+    local output
+
+    output="$(run_as_target "$1" --version 2>/dev/null)" || return 0
+    awk '/^cloud-hypervisor / {sub(/^v/, "", $NF); print $NF; exit}' <<<"$output"
 }
 
 # ------------------------------------------------------------
@@ -220,10 +255,7 @@ echo "==> Finding latest Cloud Hypervisor release"
 # is neither a draft nor a prerelease. Reading the redirect target needs
 # no API call, so there is no rate limit and no token.
 LATEST_URL="$(
-    curl -fsSL \
-        --retry 5 \
-        --retry-delay 2 \
-        --retry-all-errors \
+    "${CURL[@]}" -sS --retry 5 --max-time 60 \
         -o /dev/null \
         -w '%{url_effective}' \
         "$RELEASES_URL/latest"
@@ -241,11 +273,15 @@ echo "    Latest release: $LATEST_TAG"
 # Host kernel
 #
 # Upstream states the supported host kernel in its README ("the minimum
-# supported host kernel version is X.Y"), and releases refuse to start
-# VMs on older kernels (v55.0 needs KVM_CAP_USER_MEMORY2 from Linux 6.8).
-# Read the minimum from the README at each release tag, so the check
-# follows upstream without a hardcoded value. When the host is too old
-# for the latest release, fall back to the newest one it supports.
+# supported host kernel version is X.Y"), and a release can refuse to
+# start VMs on an older kernel (v55.0 needs KVM_CAP_USER_MEMORY2 from
+# Linux 6.8). The installer reads the minimum from the README at each
+# release tag, so the check follows upstream without a hardcoded value.
+# Releases before v55.0 call the version in that sentence the recommended
+# one. The installer holds them to it all the same, because the sentence
+# gives it as the version for "required KVM functionality".
+# When the host is too old for the latest release, the installer falls
+# back to the newest release that supports it.
 # ------------------------------------------------------------
 
 echo "==> Checking host kernel"
@@ -260,7 +296,7 @@ HOST_KERNEL_LINE="$(grep -oE '^[0-9]+\.[0-9]+' <<<"$HOST_KERNEL" || true)"
 required_kernel() {
     local readme
     readme="$(
-        curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --max-time 30 \
+        "${CURL[@]}" -sS --retry 3 --max-time 30 \
             "https://raw.githubusercontent.com/$REPO/$1/README.md"
     )" || return 1
     tr -s '[:space:]' ' ' <<<"$readme" \
@@ -274,7 +310,9 @@ RELEASE_TAG="$LATEST_TAG"
 REQUIRED_KERNEL="$(required_kernel "$LATEST_TAG")" \
     || error "Could not fetch the README for $LATEST_TAG to check the supported host kernel. Retry later."
 
-if [[ -z "$REQUIRED_KERNEL" || -z "$HOST_KERNEL_LINE" ]]; then
+if [[ -z "$HOST_KERNEL_LINE" ]]; then
+    echo "    Note: could not read a kernel version from '$HOST_KERNEL'; skipping this check."
+elif [[ -z "$REQUIRED_KERNEL" ]]; then
     echo "    Note: the $LATEST_TAG README doesn't state a supported host kernel; skipping this check."
 elif ! version_newer "$REQUIRED_KERNEL" "$HOST_KERNEL_LINE"; then
     echo "    Host kernel $HOST_KERNEL meets the minimum for $LATEST_TAG ($REQUIRED_KERNEL)"
@@ -282,10 +320,10 @@ else
     echo "    $LATEST_TAG needs host kernel $REQUIRED_KERNEL or newer; this host runs $HOST_KERNEL."
     echo "    Looking for the newest release that supports this kernel"
 
-    # The releases feed lists the most recent releases; like the
+    # The releases feed lists the most recent releases. Like the
     # redirect above, it needs no API call.
     CANDIDATE_TAGS="$(
-        curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "$RELEASES_URL.atom" \
+        "${CURL[@]}" -sS --retry 5 --max-time 60 "$RELEASES_URL.atom" \
             | grep -oE '/releases/tag/v[0-9]+(\.[0-9]+)*"' \
             | sed 's#.*/##; s/"$//' \
             | sort -u -V -r
@@ -321,16 +359,16 @@ VERSION="${RELEASE_TAG#v}"
 
 echo "==> Checking installed version"
 
-# `cloud-hypervisor --version` prints e.g. "cloud-hypervisor v55.0"
 INSTALLED_VERSION=""
 if [[ -x "$BIN_DIR/cloud-hypervisor" ]]; then
-    INSTALLED_VERSION="$("$BIN_DIR/cloud-hypervisor" --version 2>/dev/null | awk '/^cloud-hypervisor / {print $NF; exit}')" || true
-    INSTALLED_VERSION="${INSTALLED_VERSION#v}"
+    INSTALLED_VERSION="$(reported_version "$BIN_DIR/cloud-hypervisor")"
 fi
 echo "    Installed version: ${INSTALLED_VERSION:-none}"
 echo "    Target version:    $VERSION"
 
-# The version that ends up installed; changes only when we keep a newer build
+# The version that ends up installed. It differs from the target when a
+# newer installed build is kept or the downloaded binary reports another
+# version than its release tag.
 FINAL_VERSION="$VERSION"
 
 SKIP_DOWNLOAD=0
@@ -339,54 +377,16 @@ if [[ -n "$INSTALLED_VERSION" && "${FORCE:-0}" != "1" ]]; then
         SKIP_DOWNLOAD=1
         echo "    Target version already installed; skipping download (set FORCE=1 to reinstall)."
     elif version_newer "$INSTALLED_VERSION" "$LATEST_VERSION"; then
-        # Newer than the latest release, e.g. a source build or a backport
-        # release that GitHub marked as latest. Compared with the latest
-        # release rather than the target, so that after a kernel fallback
-        # an installed release this host can't run still gets replaced.
+        # The installed version is newer than the latest release, as with
+        # a source build, or when GitHub marks a backport to an older
+        # series as the latest release. The comparison is with the latest
+        # release and not with the target, so that after a kernel fallback
+        # an installed release that this host can't run is still replaced.
         SKIP_DOWNLOAD=1
         FINAL_VERSION="$INSTALLED_VERSION"
         echo "    Installed version is newer than the latest release; keeping it (set FORCE=1 to replace it)."
     fi
 fi
-
-# ------------------------------------------------------------
-# KVM / virtualization
-# ------------------------------------------------------------
-
-echo "==> Checking KVM and CPU virtualization"
-
-if [[ "$ARCH" == "x86_64" ]] && ! grep -qE -m1 '(vmx|svm)' /proc/cpuinfo; then
-    error "Hardware virtualization (VT-x/AMD-V) is disabled or not supported by the CPU."
-fi
-
-if [[ ! -e /dev/kvm ]]; then
-    error "/dev/kvm does not exist. Ensure virtualization is enabled and the KVM kernel module is loaded."
-fi
-
-if [[ ! -c /dev/kvm ]]; then
-    error "/dev/kvm exists but is not a character device."
-fi
-
-# ------------------------------------------------------------
-# TUN/TAP
-# ------------------------------------------------------------
-
-echo "==> Checking TUN/TAP support"
-
-if [[ ! -c /dev/net/tun ]]; then
-    modprobe tun 2>/dev/null || true
-
-    if [[ ! -c /dev/net/tun ]]; then
-        error "/dev/net/tun is missing. TAP networking will not work."
-    fi
-fi
-
-# ------------------------------------------------------------
-# cgroups
-#
-# Not a Cloud Hypervisor/Jailer prerequisite. We intentionally
-# do not require cgroups merely to install Cloud Hypervisor.
-# ------------------------------------------------------------
 
 # ------------------------------------------------------------
 # KVM permissions
@@ -398,75 +398,160 @@ if ! getent group kvm >/dev/null 2>&1; then
     groupadd -r kvm
 fi
 
-chgrp kvm /dev/kvm 2>/dev/null || true
-chmod 660 /dev/kvm
+KVM_TEST_CMD="exec 3<>/dev/kvm"
 
-cat > /etc/udev/rules.d/99-kvm.rules <<'EOF'
-KERNEL=="kvm", GROUP="kvm", MODE="0660"
-EOF
+bash -c "$KVM_TEST_CMD" 2>/dev/null \
+    || error "/dev/kvm exists, but even root cannot open it, so KVM is not usable on this host."
 
-# udev may be absent in containers; the chmod/ACL above still apply
+# Root cannot change the device node on every host: a container, for
+# example, can get /dev/kvm from its host read-only. The access test
+# below then decides whether the node's own permissions are enough.
+if ! { chgrp kvm /dev/kvm && chmod 660 /dev/kvm; } 2>/dev/null; then
+    echo "    Note: could not set the group and mode of /dev/kvm; its own permissions stay in effect."
+fi
+
+# The rule gives the device the same group and mode whenever udev sets it
+# up, as at boot. A host without udev, such as a container, has no rules
+# directory and no use for the rule. A file of this name that lacks the
+# rule is the administrator's own, with whatever else it sets for the
+# device, so it is not overwritten.
+KVM_RULE_FILE="/etc/udev/rules.d/99-kvm.rules"
+KVM_RULE='KERNEL=="kvm", GROUP="kvm", MODE="0660"'
+
+if [[ -d /etc/udev/rules.d ]]; then
+    if [[ ! -e "$KVM_RULE_FILE" ]]; then
+        echo "$KVM_RULE" > "$KVM_RULE_FILE"
+    elif ! grep -qxF "$KVM_RULE" "$KVM_RULE_FILE"; then
+        echo "    Note: $KVM_RULE_FILE exists without the installer's rule and was left as it is."
+    fi
+fi
+
 if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules 2>/dev/null || true
     udevadm trigger --name-match=kvm 2>/dev/null || true
+
+    # The trigger only queues an event. Waiting for udev to handle it
+    # keeps udev from rewriting the device's ACL after the entry below
+    # has been set.
+    udevadm settle --timeout=10 2>/dev/null || true
 fi
 
+# The membership is checked before usermod runs so that the closing note
+# about a new login appears only on the run that adds the user.
+ADDED_TO_KVM_GROUP=0
+
 if [[ "$TARGET_USER" != "root" ]]; then
-    echo "    Configuring KVM permissions for target user: $TARGET_USER"
+    if [[ " $(id -nG "$TARGET_USER") " == *" kvm "* ]]; then
+        echo "    $TARGET_USER is already in the kvm group"
+    else
+        echo "    Adding $TARGET_USER to the kvm group"
+        usermod -aG kvm "$TARGET_USER"
+        ADDED_TO_KVM_GROUP=1
+    fi
 
-    usermod -aG kvm "$TARGET_USER"
-
-    # ACL permits the current login/session to use /dev/kvm
-    # without requiring a logout/login cycle.
+    # The ACL entry lets a shell that the user already has open use
+    # /dev/kvm, because group membership takes effect only at the next
+    # login. On a host with systemd's uaccess rule the entry does not last:
+    # the kernel sends an event for /dev/kvm when a VM starts or stops, and
+    # udev then rewrites the device's ACL without the entry.
     if command -v setfacl >/dev/null 2>&1; then
         setfacl -m "u:$TARGET_USER:rw" /dev/kvm 2>/dev/null || true
     fi
 
-    KVM_TEST_CMD="exec 3<>/dev/kvm"
-
-    if run_as_target bash -c "$KVM_TEST_CMD" 2>/dev/null; then
-        KVM_ACCESSIBLE=1
-    elif command -v runuser >/dev/null 2>&1 \
-        && runuser -u "$TARGET_USER" -G kvm -- bash -c "$KVM_TEST_CMD" 2>/dev/null; then
-        KVM_ACCESSIBLE=1
-    else
-        KVM_ACCESSIBLE=0
-    fi
-
-    if [[ "$KVM_ACCESSIBLE" -eq 0 ]]; then
-        if ! id -nG "$TARGET_USER" | grep -qw kvm; then
-            error "Failed to verify $TARGET_USER read/write access to /dev/kvm."
-        fi
-
-        echo "    Note: Added to 'kvm' group. A new login session may be required if ACL access is unavailable."
-    fi
+    # The test command starts with the groups that the user has in the
+    # group database, so the membership added above already counts and a
+    # failure here is not one that a new login would cure.
+    run_as_target bash -c "$KVM_TEST_CMD" 2>/dev/null \
+        || error "$TARGET_USER cannot open /dev/kvm for reading and writing (the device belongs to $(stat -c '%U:%G' /dev/kvm) and has mode $(stat -c '%a' /dev/kvm))."
 fi
 
-echo "    Hardware virtualization: active"
-echo "    /dev/kvm: accessible (read/write configured)"
+echo "    /dev/kvm: $TARGET_USER can open it for reading and writing"
 echo "    /dev/net/tun: available"
+
+# ------------------------------------------------------------
+# Data directories
+# ------------------------------------------------------------
+
+echo "==> Preparing data directories"
+
+mkdir -p "$BASE_IMAGES_DIR" "$INSTANCES_DIR" "$SNAPSHOTS_DIR"
+chown root:root "$DATA_ROOT" "$BASE_IMAGES_DIR" "$INSTANCES_DIR" "$SNAPSHOTS_DIR"
+
+chmod 755 "$DATA_ROOT"
+chmod 755 "$BASE_IMAGES_DIR"
+chmod 700 "$INSTANCES_DIR"
+chmod 700 "$SNAPSHOTS_DIR"
+
+# Prints the SHA-256 digest that GitHub has recorded for asset $2 of
+# release $1, or nothing when GitHub's answer has no digest for that asset.
+# Fails when the request fails. The request is not retried, because the
+# usual failure is GitHub's limit on anonymous API requests from one IP
+# address, and a retry does not get past that limit.
+release_asset_sha256() {
+    local json
+    json="$(
+        "${CURL[@]}" -sS --max-time 30 \
+            -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$REPO/releases/tags/$1"
+    )" || return 1
+
+    # The JSON is read as a sequence of strings and braces, so that the
+    # braces and commas inside a string, as in the release notes, are not
+    # taken for structure. An asset is an object one level below the
+    # release, under its "assets" key. The "name" and "digest" of every
+    # object are kept by nesting depth, and the digest is printed when an
+    # asset closes that has the wanted name. The order of an asset's keys
+    # and the objects nested in it therefore make no difference.
+    awk -v wanted="\"$2\"" '
+        { json = json $0 "\n" }
+        END {
+            depth = 0
+            while (match(json, /"([^"\\]|\\.)*"|[{}]/)) {
+                token = substr(json, RSTART, RLENGTH)
+                json = substr(json, RSTART + RLENGTH)
+
+                if (token == "{") {
+                    depth++
+                    name[depth] = digest[depth] = key[depth] = ""
+                    is_value = 0
+                } else if (token == "}") {
+                    if (depth == 2 && key[1] == "\"assets\"" && name[2] == wanted \
+                        && digest[2] ~ /^"sha256:[0-9a-f]+"$/) {
+                        print substr(digest[2], 9, length(digest[2]) - 9)
+                        exit
+                    }
+                    depth--
+                    is_value = 0
+                } else if (json ~ /^[[:space:]]*:/) {
+                    key[depth] = token
+                    is_value = 1
+                } else {
+                    if (is_value && key[depth] == "\"name\"") name[depth] = token
+                    if (is_value && key[depth] == "\"digest\"") digest[depth] = token
+                    is_value = 0
+                }
+            }
+        }
+    ' <<<"$json"
+}
 
 if [[ "$SKIP_DOWNLOAD" -eq 0 ]]; then
 
     # ------------------------------------------------------------
-    # Release artifact
+    # Download
     # ------------------------------------------------------------
 
     ARCHIVE="$TMP_DIR/$RELEASE_ASSET"
-
-    # ------------------------------------------------------------
-    # Download binary
-    # ------------------------------------------------------------
 
     BINARY_URL="$RELEASES_URL/download/$RELEASE_TAG/$RELEASE_ASSET"
 
     echo "==> Downloading Cloud Hypervisor"
     echo "    URL: $BINARY_URL"
 
-    curl -fL \
-        --retry 5 \
-        --retry-delay 2 \
-        --retry-all-errors \
+    # The download has no overall time limit, because its size and the
+    # speed of the connection are unknown. curl gives up on a transfer
+    # that stays under 1 KiB/s for 30 seconds instead.
+    "${CURL[@]}" --retry 5 --speed-limit 1024 --speed-time 30 \
         --progress-bar \
         -o "$ARCHIVE" \
         "$BINARY_URL" \
@@ -476,45 +561,58 @@ if [[ "$SKIP_DOWNLOAD" -eq 0 ]]; then
         || error "Downloaded Cloud Hypervisor binary is empty."
 
     # ------------------------------------------------------------
-    # Validate downloaded release artifact
+    # Validate the download
     #
-    # Cloud Hypervisor does not publish a SHA-256 checksum asset with
-    # its GitHub releases. Do not guess or fabricate a checksum URL.
-    #
-    # Integrity here is based on:
-    #   - HTTPS download from the official Cloud Hypervisor GitHub repo
-    #   - exact architecture-specific official release asset
-    #   - ELF/architecture validation below
-    #   - execution/version validation after installation
-    # ------------------------------------------------------------
-
-    # ------------------------------------------------------------
-    # Validate ELF binary
+    # Cloud Hypervisor publishes no checksum file or signature with
+    # its releases. Integrity rests on the HTTPS download of the
+    # official asset for this architecture, on the SHA-256 digest
+    # that GitHub records for the asset, on the ELF, architecture
+    # and static-linking checks below, and on running the binary
+    # before it is installed.
     # ------------------------------------------------------------
 
     echo "==> Validating release binary"
 
+    # The digest comes from GitHub, as the binary does, so the comparison
+    # catches a download that was damaged on the way and nothing more. It
+    # runs before anything executes the file. GitHub's API limits anonymous
+    # requests and has no digest for releases older than the feature, so a
+    # digest that can't be had does not stop the install.
+    if EXPECTED_SHA256="$(release_asset_sha256 "$RELEASE_TAG" "$RELEASE_ASSET")" \
+        && [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+        ACTUAL_SHA256="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+
+        [[ "$ACTUAL_SHA256" == "$EXPECTED_SHA256" ]] \
+            || error "The downloaded $RELEASE_ASSET does not match the SHA-256 digest GitHub has for it in $RELEASE_TAG (expected $EXPECTED_SHA256, got $ACTUAL_SHA256), so $BIN_DIR/cloud-hypervisor was not changed."
+
+        echo "    SHA-256: matches the digest GitHub has for this release asset"
+    else
+        echo "    Note: could not get a SHA-256 digest for $RELEASE_ASSET in $RELEASE_TAG from GitHub's API; skipping the checksum check."
+    fi
+
     chmod 700 "$ARCHIVE"
 
-    if ! file "$ARCHIVE" 2>/dev/null | grep -qE 'ELF'; then
-        error "Downloaded Cloud Hypervisor artifact is not an ELF executable."
-    fi
+    # -b leaves the file's path out of the description. The path has
+    # random characters from mktemp and the asset's name in it, and either
+    # could match one of the patterns below.
+    FILE_TYPE="$(file -b "$ARCHIVE" 2>/dev/null || true)"
+
+    [[ "$FILE_TYPE" == ELF* ]] \
+        || error "The downloaded Cloud Hypervisor binary is not an ELF executable."
 
     case "$ARCH" in
         x86_64)
-            if ! file "$ARCHIVE" 2>/dev/null | grep -qE 'x86-64|AMD x86-64'; then
-                error "Downloaded binary does not appear to be an x86-64 executable."
-            fi
+            [[ "$FILE_TYPE" =~ x86-64 ]] \
+                || error "Downloaded binary does not appear to be an x86-64 executable."
             ;;
         aarch64)
-            if ! file "$ARCHIVE" 2>/dev/null | grep -qE 'ARM aarch64|ARM64|AArch64'; then
-                error "Downloaded binary does not appear to be an AArch64 executable."
-            fi
+            [[ "$FILE_TYPE" =~ ARM\ aarch64|ARM64|AArch64 ]] \
+                || error "Downloaded binary does not appear to be an AArch64 executable."
             ;;
     esac
 
-    # Cloud Hypervisor's official release artifact is the static binary.
-    # Verify that it does not have a dynamic loader dependency.
+    # The official release asset is a static binary, so a file that needs
+    # a dynamic loader is not that asset.
     if command -v ldd >/dev/null 2>&1; then
         LDD_OUT="$(ldd "$ARCHIVE" 2>&1 || true)"
 
@@ -523,7 +621,7 @@ if [[ "$SKIP_DOWNLOAD" -eq 0 ]]; then
         elif [[ "$LDD_OUT" == *"ld-linux"* || "$LDD_OUT" == *"libc.so"* || "$LDD_OUT" == *"=>"* ]]; then
             error "Cloud Hypervisor release binary appears to be dynamically linked."
         else
-            echo "    Static linking: could not be conclusively determined by ldd; continuing because the official static asset was selected."
+            echo "    Static linking: ldd gave no clear answer. Continuing, because the file is the official static asset."
         fi
     fi
 
@@ -533,10 +631,27 @@ if [[ "$SKIP_DOWNLOAD" -eq 0 ]]; then
 
     echo "==> Installing Cloud Hypervisor to $BIN_DIR"
 
-    # Install via a temporary file + rename so a running or interrupted
-    # install never leaves a partially written binary in place.
-    install -m 755 -o root -g root "$ARCHIVE" "$BIN_DIR/.cloud-hypervisor.new"
-    mv -f "$BIN_DIR/.cloud-hypervisor.new" "$BIN_DIR/cloud-hypervisor"
+    # The binary is copied to a staged file and then renamed, so that an
+    # interrupted install never leaves a partly written binary at the
+    # final path.
+    install -m 755 -o root -g root "$ARCHIVE" "$STAGED_BINARY"
+
+    # Run the staged copy before it replaces the installed binary, because
+    # a download that can't execute on this host must not take the place
+    # of a working installation. The staged copy is run instead of the
+    # download because the temporary directory can be on a noexec mount,
+    # and because the target user, who runs it, cannot read that directory.
+    STAGED_VERSION="$(reported_version "$STAGED_BINARY")"
+
+    [[ -n "$STAGED_VERSION" ]] \
+        || error "The downloaded $RELEASE_TAG binary does not run on this host, so $BIN_DIR/cloud-hypervisor was not changed."
+
+    if [[ "$STAGED_VERSION" != "$VERSION" ]]; then
+        echo "    Note: the $RELEASE_TAG binary reports version $STAGED_VERSION."
+        FINAL_VERSION="$STAGED_VERSION"
+    fi
+
+    mv -f "$STAGED_BINARY" "$BIN_DIR/cloud-hypervisor"
 
 fi
 
@@ -544,15 +659,9 @@ fi
 # Test executable
 # ------------------------------------------------------------
 
-echo "==> Testing installed binary"
+echo "==> Testing installed binary as $TARGET_USER"
 
-"$BIN_DIR/cloud-hypervisor" --version
-
-if [[ "$TARGET_USER" != "root" ]]; then
-    echo "==> Testing execution as $TARGET_USER"
-    run_as_target "$BIN_DIR/cloud-hypervisor" --version
-    echo "    Non-root binary execution verified"
-fi
+run_as_target "$BIN_DIR/cloud-hypervisor" --version
 
 # ------------------------------------------------------------
 # Result
@@ -577,5 +686,15 @@ echo
 
 if [[ "$RELEASE_TAG" != "$LATEST_TAG" ]]; then
     echo "Note: $LATEST_TAG needs host kernel $REQUIRED_KERNEL or newer (this host runs $HOST_KERNEL); upgrade the host kernel to get it."
+    echo
+fi
+
+if [[ "$TARGET_USER" == "root" ]]; then
+    echo "Note: this run was for root, so no other user was given access to /dev/kvm. Run the installer with TARGET_USER=<name> to give a user access."
+    echo
+fi
+
+if [[ "$ADDED_TO_KVM_GROUP" -eq 1 ]]; then
+    echo "Note: $TARGET_USER was added to the kvm group. A shell that is already open gets the group at the next login; until then, run 'newgrp kvm' in it before using Cloud Hypervisor."
     echo
 fi
