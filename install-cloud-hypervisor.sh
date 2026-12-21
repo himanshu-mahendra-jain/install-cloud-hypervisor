@@ -488,6 +488,14 @@ if [[ "$TARGET_USER" != "root" ]]; then
         ADDED_TO_KVM_GROUP=1
     fi
 
+    # The test command starts with the groups that the user has in the
+    # group database, so the membership added above already counts and a
+    # failure here is not one that a new login would cure. The test runs
+    # before the ACL entry below is set, because access that only the entry
+    # gives does not last.
+    run_as_target bash -c "$KVM_TEST_CMD" 2>/dev/null \
+        || error "$TARGET_USER cannot open /dev/kvm for reading and writing (the device belongs to $(stat -c '%U:%G' /dev/kvm) and has mode $(stat -c '%a' /dev/kvm))."
+
     # The ACL entry lets a shell that the user already has open use
     # /dev/kvm, because group membership takes effect only at the next
     # login. On a host with systemd's uaccess rule the entry does not last:
@@ -496,12 +504,6 @@ if [[ "$TARGET_USER" != "root" ]]; then
     if command -v setfacl >/dev/null 2>&1; then
         setfacl -m "u:$TARGET_USER:rw" /dev/kvm 2>/dev/null || true
     fi
-
-    # The test command starts with the groups that the user has in the
-    # group database, so the membership added above already counts and a
-    # failure here is not one that a new login would cure.
-    run_as_target bash -c "$KVM_TEST_CMD" 2>/dev/null \
-        || error "$TARGET_USER cannot open /dev/kvm for reading and writing (the device belongs to $(stat -c '%U:%G' /dev/kvm) and has mode $(stat -c '%a' /dev/kvm))."
 fi
 
 echo "    /dev/kvm: $TARGET_USER can open it for reading and writing"
@@ -714,7 +716,7 @@ echo
 echo "Architecture     : $ARCH"
 echo "Version          : $FINAL_VERSION"
 echo "Kernel           : $(uname -r)"
-echo "KVM Status       : verified (read/write access configured)"
+echo "KVM Status       : read/write for $TARGET_USER"
 echo "TUN/TAP          : verified"
 echo "Binary           : $BIN_DIR/cloud-hypervisor"
 echo "Data Directory   : $DATA_ROOT"

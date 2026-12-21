@@ -52,7 +52,7 @@ The installer checks that `/dev/kvm` exists and is a character device, and stops
 KERNEL=="kvm", GROUP="kvm", MODE="0660"
 ```
 
-It also tries to set an ACL entry on `/dev/kvm`, so that a shell the user already has open can use KVM at once. On a host with systemd's `uaccess` udev rule that entry does not last: the kernel sends an event for `/dev/kvm` when a VM starts or stops, and udev then rewrites the device's ACL without it. After that, a shell opened before the install needs a new login, or `newgrp kvm`, to get the `kvm` group. The installer says so on the run that adds the user to the group. The scripts are not affected, because they start the user's commands with the user's current groups.
+It also tries to set an ACL entry on `/dev/kvm`, so that a shell the user already has open can use KVM at once. It tests the user's access before it sets that entry, so the access it reports comes from the user's groups. On a host with systemd's `uaccess` udev rule that entry does not last: the kernel sends an event for `/dev/kvm` when a VM starts or stops, and udev then rewrites the device's ACL without it. After that, a shell opened before the install needs a new login, or `newgrp kvm`, to get the `kvm` group. The installer says so on the run that adds the user to the group. The scripts are not affected, because they start the user's commands with the user's current groups.
 
 ## Release Download and Validation
 
@@ -145,7 +145,7 @@ A successful installation reports something like:
 Architecture     : x86_64
 Version          : <version>
 Kernel           : <kernel>
-KVM Status       : verified (read/write access configured)
+KVM Status       : read/write for <user>
 TUN/TAP          : verified
 Binary           : /usr/local/bin/cloud-hypervisor
 Data Directory   : /var/lib/cloud-hypervisor-data
