@@ -33,13 +33,18 @@ error() {
 # ------------------------------------------------------------
 
 if [[ "$EUID" -ne 0 ]]; then
-    if command -v sudo >/dev/null 2>&1; then
-        echo "Root privileges required. Re-running with sudo..."
-        SCRIPT_PATH="$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")"
-        exec sudo --preserve-env=TARGET_USER -- bash "$SCRIPT_PATH" "$@"
-    else
-        error "This script needs root privileges, and sudo was not found. Run it as root."
-    fi
+    command -v sudo >/dev/null 2>&1 \
+        || error "This script needs root privileges, and sudo was not found. Run it as root."
+
+    # BASH_SOURCE is empty when bash reads the script from a pipe. $0 is then
+    # the name of the shell, and a file of that name in the current directory
+    # would be run through sudo in place of the script.
+    SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]:-}" 2>/dev/null || true)"
+    [[ -f "$SCRIPT_PATH" ]] \
+        || error "Cannot re-run through sudo when the script is piped. Save it to a file, then run: sudo bash cloud-hypervisor-demo-alpine.sh"
+
+    echo "Root privileges required. Re-running with sudo..."
+    exec sudo --preserve-env=TARGET_USER -- bash "$SCRIPT_PATH" "$@"
 fi
 
 # nft, sysctl, losetup and runuser are in the sbin directories, which root's

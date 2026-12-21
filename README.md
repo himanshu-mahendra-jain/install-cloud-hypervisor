@@ -25,7 +25,7 @@ chmod +x install-cloud-hypervisor.sh
 sudo ./install-cloud-hypervisor.sh
 ```
 
-Run as a non-root user, the installer re-runs itself through `sudo`. It needs root to manage the system-wide binary, the KVM permissions, the udev rule, and the data directories.
+Run as a non-root user, the installer re-runs itself through `sudo`. It can't do that when it is piped into a shell, so pipe it into `sudo bash` instead. It needs root to manage the system-wide binary, the KVM permissions, the udev rule, and the data directories.
 
 The binary is installed to `/usr/local/bin/cloud-hypervisor` (`root:root`, `0755`), so it is on the normal `PATH`. Verify with `cloud-hypervisor --version`. The installer itself runs the binary as the target user.
 
@@ -69,7 +69,7 @@ chmod +x cloud-hypervisor-demo-alpine.sh
 sudo ./cloud-hypervisor-demo-alpine.sh
 ```
 
-The script re-runs itself through `sudo` when needed and installs missing packages (`e2fsprogs`, `iproute2`, `nftables`, `git`, `gcc`, `make`, `libc6-dev`, `bc`, `bison`, `flex`, `perl`, `pkgconf`, `libssl-dev`, `libelf-dev`, `dwarves`, and others). Only one instance can run at a time. The VM runs in the foreground with its serial console attached to the terminal; run `poweroff` inside the VM to stop it. The demo keeps its files in a directory with mode `0700` that the target user owns. Root creates the directory and then reads and writes everything in it as the target user, so a link placed there cannot lead root to another file; the demo stops if the directory belongs to someone else or is writable by other users.
+The script re-runs itself through `sudo` in the same way as the installer, and installs missing packages (`e2fsprogs`, `iproute2`, `nftables`, `git`, `gcc`, `make`, `libc6-dev`, `bc`, `bison`, `flex`, `perl`, `pkgconf`, `libssl-dev`, `libelf-dev`, `dwarves`, and others). Only one instance can run at a time. The VM runs in the foreground with its serial console attached to the terminal; run `poweroff` inside the VM to stop it. The demo keeps its files in a directory with mode `0700` that the target user owns. Root creates the directory and then reads and writes everything in it as the target user, so a link placed there cannot lead root to another file; the demo stops if the directory belongs to someone else or is writable by other users.
 
 ```text
 /var/lib/cloud-hypervisor-data/test-alpine/
