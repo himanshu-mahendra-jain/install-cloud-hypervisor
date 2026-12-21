@@ -91,8 +91,10 @@ PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 # account.
 TARGET_USER="${TARGET_USER:-${SUDO_USER:-$(id -un)}}"
 
-id -u "$TARGET_USER" >/dev/null 2>&1 \
+# id also accepts a user ID, while runuser below needs the name.
+TARGET_NAME="$(id -un -- "$TARGET_USER" 2>/dev/null)" \
     || error "User '$TARGET_USER' does not exist. Set TARGET_USER to an existing account."
+TARGET_USER="$TARGET_NAME"
 
 TARGET_GROUP="$(id -gn "$TARGET_USER")"
 

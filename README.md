@@ -44,7 +44,7 @@ Each release's README states a minimum host kernel, and a release can refuse to 
 
 ## Target User and KVM
 
-When run through `sudo`, both scripts take the target user from `SUDO_USER`; set `TARGET_USER=<name>` to choose another existing account. Run directly as root without `TARGET_USER`, they use root: the installer then gives no other user access to KVM, the demo builds the kernel and runs the VM as root, and both say so. The installer gives the target user access to KVM and runs the installed binary as that user. In the demo, that user owns the VM files, builds the kernel and runs the VM. Cloud Hypervisor is never placed in the user's home directory.
+When run through `sudo`, both scripts take the target user from `SUDO_USER`; set `TARGET_USER` to the name or the user ID of another existing account. Run directly as root without `TARGET_USER`, they use root: the installer then gives no other user access to KVM, the demo builds the kernel and runs the VM as root, and both say so. The installer gives the target user access to KVM and runs the installed binary as that user. In the demo, that user owns the VM files, builds the kernel and runs the VM. Cloud Hypervisor is never placed in the user's home directory.
 
 The installer checks that `/dev/kvm` exists and is a character device, and stops unless both root and the target user can open it for reading and writing. It creates the `kvm` group if needed, adds the target user to it, and on a host with udev writes `/etc/udev/rules.d/99-kvm.rules`, unless a file of that name already exists without this rule:
 

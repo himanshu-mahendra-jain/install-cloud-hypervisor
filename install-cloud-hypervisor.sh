@@ -84,8 +84,10 @@ PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 # the TARGET_USER environment variable names another account.
 TARGET_USER="${TARGET_USER:-${SUDO_USER:-$(id -un)}}"
 
-id -u "$TARGET_USER" >/dev/null 2>&1 \
+# id also accepts a user ID, while runuser and usermod below need the name.
+TARGET_NAME="$(id -un -- "$TARGET_USER" 2>/dev/null)" \
     || error "User '$TARGET_USER' does not exist. Set TARGET_USER to an existing account."
+TARGET_USER="$TARGET_NAME"
 
 run_as_target() {
     if [[ "$TARGET_USER" == "root" ]]; then
