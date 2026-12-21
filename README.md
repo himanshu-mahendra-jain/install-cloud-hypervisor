@@ -25,7 +25,7 @@ chmod +x install-cloud-hypervisor.sh
 sudo ./install-cloud-hypervisor.sh
 ```
 
-Run as a non-root user, the installer re-runs itself through `sudo`. It can't do that when it is piped into a shell, so pipe it into `sudo bash` instead. It needs root to manage the system-wide binary, the KVM permissions, the udev rule, and the data directories.
+Run as a non-root user, the installer re-runs itself through `sudo`. It can't do that when it is piped into a shell, so pipe it into `sudo bash` instead. It needs root to manage the system-wide binary, the KVM permissions, the udev rule, and the data directories. Neither script takes arguments: `-h`, `--help` and `help` print a short usage text, and any other argument stops the script before it changes anything.
 
 The binary is installed to `/usr/local/bin/cloud-hypervisor` (`root:root`, `0755`), so it is on the normal `PATH`. Verify with `cloud-hypervisor --version`. The installer itself runs the binary as the target user.
 

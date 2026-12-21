@@ -29,6 +29,41 @@ error() {
 }
 
 # ------------------------------------------------------------
+# Arguments
+# ------------------------------------------------------------
+
+usage() {
+    cat <<EOF
+Build the Alpine Linux demo VM and boot it with Cloud Hypervisor
+
+Usage: sudo $0
+
+The VM runs in the foreground with its serial console on this terminal.
+Run 'poweroff' inside the VM to stop it.
+
+Environment:
+  TARGET_USER=name   the user who owns the VM files, builds the kernel and runs the VM
+                     (default: the user who ran sudo)
+EOF
+}
+
+# The demo takes no arguments. It stops at any argument, because a mistyped
+# option or a request for help must not start a kernel build and a VM.
+if [[ "$#" -gt 0 ]]; then
+    case "$1" in
+        -h|--help|help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+fi
+
+# ------------------------------------------------------------
 # Ensure root privileges
 # ------------------------------------------------------------
 

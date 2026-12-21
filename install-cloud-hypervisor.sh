@@ -26,6 +26,38 @@ error() {
 }
 
 # ------------------------------------------------------------
+# Arguments
+# ------------------------------------------------------------
+
+usage() {
+    cat <<EOF
+Install the latest stable Cloud Hypervisor release that the host kernel supports
+
+Usage: sudo $0
+
+Environment:
+  FORCE=1            reinstall even when the target version or a newer one is already installed
+  TARGET_USER=name   the non-root user who gets KVM access (default: the user who ran sudo)
+EOF
+}
+
+# The installer takes no arguments. It stops at any argument, because a
+# mistyped option or a request for help must not start an installation.
+if [[ "$#" -gt 0 ]]; then
+    case "$1" in
+        -h|--help|help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+fi
+
+# ------------------------------------------------------------
 # Ensure root privileges
 # ------------------------------------------------------------
 
