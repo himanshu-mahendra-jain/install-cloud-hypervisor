@@ -10,7 +10,7 @@ The installer downloads the official static Cloud Hypervisor binary, checks the 
 * Hardware virtualization enabled (Intel VT-x, AMD-V, or nested KVM)
 * `/dev/kvm`, `/dev/net/tun`, and root privileges or `sudo`
 
-The installer accepts any distribution whose `/etc/os-release` has `ID=debian` or `debian` in `ID_LIKE`. Before it downloads Cloud Hypervisor, it checks CPU virtualization support on x86_64, `/dev/kvm`, and TUN/TAP. If `/dev/net/tun` is missing, it tries to load the `tun` module and stops if the device is still missing. The demo needs TUN/TAP because it attaches a host TAP interface to the VM.
+The installer accepts any distribution whose `/etc/os-release` has `ID=debian` or `debian` in `ID_LIKE`. Before it installs a package or downloads Cloud Hypervisor, it checks the architecture, CPU virtualization support on x86_64, `/dev/kvm`, and TUN/TAP. If `/dev/net/tun` is missing, it tries to load the `tun` module and stops if the device is still missing. The demo needs TUN/TAP because it attaches a host TAP interface to the VM.
 
 ## What It Installs
 

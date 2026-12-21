@@ -143,10 +143,10 @@ cleanup() {
 trap cleanup EXIT
 
 # ------------------------------------------------------------
-# Check distribution and dependencies
+# Check distribution
 # ------------------------------------------------------------
 
-echo "==> Verifying distribution and dependencies"
+echo "==> Verifying distribution"
 
 if [[ -f /etc/os-release ]]; then
     # shellcheck disable=SC1091
@@ -159,46 +159,8 @@ else
     error "Cannot detect operating system (/etc/os-release missing)."
 fi
 
-# The installer needs only these packages. The Alpine demo installs its
-# own build and networking packages.
-REQUIRED_PACKAGES=(
-    acl
-    ca-certificates
-    curl
-    file
-)
-
-# Succeeds when package $1 is installed. The exit status of `dpkg -s` does
-# not tell, because it is also zero for a removed package whose
-# configuration files are still on the host.
-package_installed() {
-    dpkg-query -W -f='${db:Status-Status}\n' "$1" 2>/dev/null | grep -qx installed
-}
-
-if command -v apt-get >/dev/null 2>&1; then
-    MISSING_PACKAGES=()
-
-    for pkg in "${REQUIRED_PACKAGES[@]}"; do
-        if ! package_installed "$pkg"; then
-            MISSING_PACKAGES+=("$pkg")
-        fi
-    done
-
-    if [[ "${#MISSING_PACKAGES[@]}" -gt 0 ]]; then
-        echo "    Installing missing packages: ${MISSING_PACKAGES[*]}"
-        export DEBIAN_FRONTEND=noninteractive
-
-        # apt-get runs without the lock's descriptor, because a service
-        # that a package starts would inherit it and keep the lock after
-        # this script has exited.
-        apt-get update 9>&-
-        apt-get install -y "${MISSING_PACKAGES[@]}" 9>&-
-    else
-        echo "    All required packages are already installed"
-    fi
-else
-    error "apt-get was not found. This script needs a Debian-based host that uses apt."
-fi
+command -v apt-get >/dev/null 2>&1 \
+    || error "apt-get was not found. This script needs a Debian-based host that uses apt."
 
 # ------------------------------------------------------------
 # Detect architecture
@@ -253,6 +215,52 @@ if [[ ! -c /dev/net/tun ]]; then
     if [[ ! -c /dev/net/tun ]]; then
         error "/dev/net/tun is missing. TAP networking will not work."
     fi
+fi
+
+# ------------------------------------------------------------
+# Packages
+#
+# The packages are installed after the checks above, so that a
+# host that cannot run Cloud Hypervisor is left as it was.
+# ------------------------------------------------------------
+
+echo "==> Checking packages"
+
+# The installer needs only these packages. The Alpine demo installs its
+# own build and networking packages.
+REQUIRED_PACKAGES=(
+    acl
+    ca-certificates
+    curl
+    file
+)
+
+# Succeeds when package $1 is installed. The exit status of `dpkg -s` does
+# not tell, because it is also zero for a removed package whose
+# configuration files are still on the host.
+package_installed() {
+    dpkg-query -W -f='${db:Status-Status}\n' "$1" 2>/dev/null | grep -qx installed
+}
+
+MISSING_PACKAGES=()
+
+for pkg in "${REQUIRED_PACKAGES[@]}"; do
+    if ! package_installed "$pkg"; then
+        MISSING_PACKAGES+=("$pkg")
+    fi
+done
+
+if [[ "${#MISSING_PACKAGES[@]}" -gt 0 ]]; then
+    echo "    Installing missing packages: ${MISSING_PACKAGES[*]}"
+    export DEBIAN_FRONTEND=noninteractive
+
+    # apt-get runs without the lock's descriptor, because a service that
+    # a package starts would inherit it and keep the lock after this
+    # script has exited.
+    apt-get update 9>&-
+    apt-get install -y "${MISSING_PACKAGES[@]}" 9>&-
+else
+    echo "    All required packages are already installed"
 fi
 
 # ------------------------------------------------------------
