@@ -450,8 +450,8 @@ assert_host_clean "The demo"
 
 # The disk and the kernel are built once. A run that built either of them
 # again would take minutes more and would lose what the guest has written.
-# The kernel is compared by its inode and its time of change, which a build
-# replaces. The demo's message is not used for that, because the demo prints
+# The kernel is compared by its inode and its modification time, which a
+# build replaces. The demo's message is not used for that, because the demo prints
 # another one when it cannot look up the latest kernel release.
 step "Second run of the demo: it must use the disk and the kernel of the first run"
 kernel_before="$(stat -c '%i %Y' "$KERNEL")"
