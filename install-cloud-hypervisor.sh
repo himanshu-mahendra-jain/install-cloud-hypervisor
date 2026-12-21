@@ -164,7 +164,9 @@ if [[ -f /etc/os-release ]]; then
     # shellcheck disable=SC1091
     . /etc/os-release
 
-    if [[ "${ID:-}" != "debian" && "${ID_LIKE:-}" != *"debian"* ]]; then
+    # ID_LIKE is a list of names with spaces between them. With a space at
+    # both ends of the list, " debian " matches a whole name only.
+    if [[ "${ID:-}" != "debian" && " ${ID_LIKE:-} " != *" debian "* ]]; then
         error "Unsupported distribution: ${PRETTY_NAME:-Linux}. Debian or a Debian derivative is required."
     fi
 else
@@ -203,7 +205,9 @@ echo "    Release asset: $RELEASE_ASSET"
 
 echo "==> Checking KVM and CPU virtualization"
 
-if [[ "$ARCH" == "x86_64" ]] && ! grep -qE -m1 '(vmx|svm)' /proc/cpuinfo; then
+# The flags are matched as whole words. A CPU whose firmware has turned
+# AMD-V off has no svm flag, but it can still have svm_lock.
+if [[ "$ARCH" == "x86_64" ]] && ! grep -qE -m1 '\b(vmx|svm)\b' /proc/cpuinfo; then
     error "Hardware virtualization (VT-x/AMD-V) is disabled or not supported by the CPU."
 fi
 
