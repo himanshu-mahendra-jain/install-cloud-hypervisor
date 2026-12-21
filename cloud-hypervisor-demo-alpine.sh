@@ -29,17 +29,57 @@ error() {
 }
 
 # ------------------------------------------------------------
+# Arguments
+# ------------------------------------------------------------
+
+usage() {
+    cat <<EOF
+Build the Alpine Linux demo VM and boot it with Cloud Hypervisor
+
+Usage: sudo $0
+
+The VM runs in the foreground with its serial console on this terminal.
+Run 'poweroff' inside the VM to stop it.
+
+Environment:
+  TARGET_USER=name   the user who owns the VM files, builds the kernel and runs the VM
+                     (default: the user who ran sudo)
+EOF
+}
+
+# The demo takes no arguments. It stops at any argument, because a mistyped
+# option or a request for help must not start a kernel build and a VM.
+if [[ "$#" -gt 0 ]]; then
+    case "$1" in
+        -h|--help|help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+fi
+
+# ------------------------------------------------------------
 # Ensure root privileges
 # ------------------------------------------------------------
 
 if [[ "$EUID" -ne 0 ]]; then
-    if command -v sudo >/dev/null 2>&1; then
-        echo "Root privileges required. Re-running with sudo..."
-        SCRIPT_PATH="$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")"
-        exec sudo --preserve-env=TARGET_USER -- bash "$SCRIPT_PATH" "$@"
-    else
-        error "This script needs root privileges, and sudo was not found. Run it as root."
-    fi
+    command -v sudo >/dev/null 2>&1 \
+        || error "This script needs root privileges, and sudo was not found. Run it as root."
+
+    # BASH_SOURCE is empty when bash reads the script from a pipe. $0 is then
+    # the name of the shell, and a file of that name in the current directory
+    # would be run through sudo in place of the script.
+    SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]:-}" 2>/dev/null || true)"
+    [[ -f "$SCRIPT_PATH" ]] \
+        || error "Cannot re-run through sudo when the script is piped. Save it to a file, then run: sudo bash cloud-hypervisor-demo-alpine.sh"
+
+    echo "Root privileges required. Re-running with sudo..."
+    exec sudo --preserve-env=TARGET_USER -- bash "$SCRIPT_PATH" "$@"
 fi
 
 # nft, sysctl, losetup and runuser are in the sbin directories, which root's
@@ -51,8 +91,10 @@ PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 # account.
 TARGET_USER="${TARGET_USER:-${SUDO_USER:-$(id -un)}}"
 
-id -u "$TARGET_USER" >/dev/null 2>&1 \
+# id also accepts a user ID, while runuser below needs the name.
+TARGET_NAME="$(id -un -- "$TARGET_USER" 2>/dev/null)" \
     || error "User '$TARGET_USER' does not exist. Set TARGET_USER to an existing account."
+TARGET_USER="$TARGET_NAME"
 
 TARGET_GROUP="$(id -gn "$TARGET_USER")"
 

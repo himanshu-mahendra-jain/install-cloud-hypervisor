@@ -26,17 +26,54 @@ error() {
 }
 
 # ------------------------------------------------------------
+# Arguments
+# ------------------------------------------------------------
+
+usage() {
+    cat <<EOF
+Install the latest stable Cloud Hypervisor release that the host kernel supports
+
+Usage: sudo $0
+
+Environment:
+  FORCE=1            reinstall even when the target version or a newer one is already installed
+  TARGET_USER=name   the non-root user who gets KVM access (default: the user who ran sudo)
+EOF
+}
+
+# The installer takes no arguments. It stops at any argument, because a
+# mistyped option or a request for help must not start an installation.
+if [[ "$#" -gt 0 ]]; then
+    case "$1" in
+        -h|--help|help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+fi
+
+# ------------------------------------------------------------
 # Ensure root privileges
 # ------------------------------------------------------------
 
 if [[ "$EUID" -ne 0 ]]; then
-    if command -v sudo >/dev/null 2>&1; then
-        echo "Root privileges required. Re-running with sudo..."
-        SCRIPT_PATH="$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")"
-        exec sudo --preserve-env=FORCE,TARGET_USER -- bash "$SCRIPT_PATH" "$@"
-    else
-        error "This script needs root privileges, and sudo was not found. Run it as root."
-    fi
+    command -v sudo >/dev/null 2>&1 \
+        || error "This script needs root privileges, and sudo was not found. Run it as root."
+
+    # BASH_SOURCE is empty when bash reads the script from a pipe. $0 is then
+    # the name of the shell, and a file of that name in the current directory
+    # would be run through sudo in place of the script.
+    SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]:-}" 2>/dev/null || true)"
+    [[ -f "$SCRIPT_PATH" ]] \
+        || error "Cannot re-run through sudo when the script is piped. Save it to a file, then run: sudo bash install-cloud-hypervisor.sh"
+
+    echo "Root privileges required. Re-running with sudo..."
+    exec sudo --preserve-env=FORCE,TARGET_USER -- bash "$SCRIPT_PATH" "$@"
 fi
 
 # groupadd, usermod and modprobe are in the sbin directories, which root's
@@ -47,8 +84,10 @@ PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 # the TARGET_USER environment variable names another account.
 TARGET_USER="${TARGET_USER:-${SUDO_USER:-$(id -un)}}"
 
-id -u "$TARGET_USER" >/dev/null 2>&1 \
+# id also accepts a user ID, while runuser and usermod below need the name.
+TARGET_NAME="$(id -un -- "$TARGET_USER" 2>/dev/null)" \
     || error "User '$TARGET_USER' does not exist. Set TARGET_USER to an existing account."
+TARGET_USER="$TARGET_NAME"
 
 run_as_target() {
     if [[ "$TARGET_USER" == "root" ]]; then
@@ -92,6 +131,12 @@ TMP_DIR=""
 STAGED_BINARY="$BIN_DIR/.cloud-hypervisor.new"
 
 cleanup() {
+    # Both removals must run even when the first one fails or another
+    # signal arrives, as it does when sudo closes its terminal after
+    # passing on a hangup.
+    set +e
+    trap '' HUP INT PIPE TERM
+
     if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
         rm -rf -- "$TMP_DIR"
     fi
@@ -101,65 +146,35 @@ cleanup() {
     rm -f -- "$STAGED_BINARY"
 }
 
+# A signal ends the script through exit, so that the cleanup runs and the
+# exit status names the signal.
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
 
 # ------------------------------------------------------------
-# Check distribution and dependencies
+# Check distribution
 # ------------------------------------------------------------
 
-echo "==> Verifying distribution and dependencies"
+echo "==> Verifying distribution"
 
 if [[ -f /etc/os-release ]]; then
     # shellcheck disable=SC1091
     . /etc/os-release
 
-    if [[ "${ID:-}" != "debian" && "${ID_LIKE:-}" != *"debian"* ]]; then
+    # ID_LIKE is a list of names with spaces between them. With a space at
+    # both ends of the list, " debian " matches a whole name only.
+    if [[ "${ID:-}" != "debian" && " ${ID_LIKE:-} " != *" debian "* ]]; then
         error "Unsupported distribution: ${PRETTY_NAME:-Linux}. Debian or a Debian derivative is required."
     fi
 else
     error "Cannot detect operating system (/etc/os-release missing)."
 fi
 
-# The installer needs only these packages. The Alpine demo installs its
-# own build and networking packages.
-REQUIRED_PACKAGES=(
-    acl
-    ca-certificates
-    curl
-    file
-)
-
-# Succeeds when package $1 is installed. The exit status of `dpkg -s` does
-# not tell, because it is also zero for a removed package whose
-# configuration files are still on the host.
-package_installed() {
-    dpkg-query -W -f='${db:Status-Status}\n' "$1" 2>/dev/null | grep -qx installed
-}
-
-if command -v apt-get >/dev/null 2>&1; then
-    MISSING_PACKAGES=()
-
-    for pkg in "${REQUIRED_PACKAGES[@]}"; do
-        if ! package_installed "$pkg"; then
-            MISSING_PACKAGES+=("$pkg")
-        fi
-    done
-
-    if [[ "${#MISSING_PACKAGES[@]}" -gt 0 ]]; then
-        echo "    Installing missing packages: ${MISSING_PACKAGES[*]}"
-        export DEBIAN_FRONTEND=noninteractive
-
-        # apt-get runs without the lock's descriptor, because a service
-        # that a package starts would inherit it and keep the lock after
-        # this script has exited.
-        apt-get update 9>&-
-        apt-get install -y "${MISSING_PACKAGES[@]}" 9>&-
-    else
-        echo "    All required packages are already installed"
-    fi
-else
-    error "apt-get was not found. This script needs a Debian-based host that uses apt."
-fi
+command -v apt-get >/dev/null 2>&1 \
+    || error "apt-get was not found. This script needs a Debian-based host that uses apt."
 
 # ------------------------------------------------------------
 # Detect architecture
@@ -190,7 +205,9 @@ echo "    Release asset: $RELEASE_ASSET"
 
 echo "==> Checking KVM and CPU virtualization"
 
-if [[ "$ARCH" == "x86_64" ]] && ! grep -qE -m1 '(vmx|svm)' /proc/cpuinfo; then
+# The flags are matched as whole words. A CPU whose firmware has turned
+# AMD-V off has no svm flag, but it can still have svm_lock.
+if [[ "$ARCH" == "x86_64" ]] && ! grep -qE -m1 '\b(vmx|svm)\b' /proc/cpuinfo; then
     error "Hardware virtualization (VT-x/AMD-V) is disabled or not supported by the CPU."
 fi
 
@@ -214,6 +231,52 @@ if [[ ! -c /dev/net/tun ]]; then
     if [[ ! -c /dev/net/tun ]]; then
         error "/dev/net/tun is missing. TAP networking will not work."
     fi
+fi
+
+# ------------------------------------------------------------
+# Packages
+#
+# The packages are installed after the checks above, so that a
+# host that cannot run Cloud Hypervisor is left as it was.
+# ------------------------------------------------------------
+
+echo "==> Checking packages"
+
+# The installer needs only these packages. The Alpine demo installs its
+# own build and networking packages.
+REQUIRED_PACKAGES=(
+    acl
+    ca-certificates
+    curl
+    file
+)
+
+# Succeeds when package $1 is installed. The exit status of `dpkg -s` does
+# not tell, because it is also zero for a removed package whose
+# configuration files are still on the host.
+package_installed() {
+    dpkg-query -W -f='${db:Status-Status}\n' "$1" 2>/dev/null | grep -qx installed
+}
+
+MISSING_PACKAGES=()
+
+for pkg in "${REQUIRED_PACKAGES[@]}"; do
+    if ! package_installed "$pkg"; then
+        MISSING_PACKAGES+=("$pkg")
+    fi
+done
+
+if [[ "${#MISSING_PACKAGES[@]}" -gt 0 ]]; then
+    echo "    Installing missing packages: ${MISSING_PACKAGES[*]}"
+    export DEBIAN_FRONTEND=noninteractive
+
+    # apt-get runs without the lock's descriptor, because a service that
+    # a package starts would inherit it and keep the lock after this
+    # script has exited.
+    apt-get update 9>&-
+    apt-get install -y "${MISSING_PACKAGES[@]}" 9>&-
+else
+    echo "    All required packages are already installed"
 fi
 
 # ------------------------------------------------------------
@@ -449,6 +512,14 @@ if [[ "$TARGET_USER" != "root" ]]; then
         ADDED_TO_KVM_GROUP=1
     fi
 
+    # The test command starts with the groups that the user has in the
+    # group database, so the membership added above already counts and a
+    # failure here is not one that a new login would cure. The test runs
+    # before the ACL entry below is set, because access that only the entry
+    # gives does not last.
+    run_as_target bash -c "$KVM_TEST_CMD" 2>/dev/null \
+        || error "$TARGET_USER cannot open /dev/kvm for reading and writing (the device belongs to $(stat -c '%U:%G' /dev/kvm) and has mode $(stat -c '%a' /dev/kvm))."
+
     # The ACL entry lets a shell that the user already has open use
     # /dev/kvm, because group membership takes effect only at the next
     # login. On a host with systemd's uaccess rule the entry does not last:
@@ -457,12 +528,6 @@ if [[ "$TARGET_USER" != "root" ]]; then
     if command -v setfacl >/dev/null 2>&1; then
         setfacl -m "u:$TARGET_USER:rw" /dev/kvm 2>/dev/null || true
     fi
-
-    # The test command starts with the groups that the user has in the
-    # group database, so the membership added above already counts and a
-    # failure here is not one that a new login would cure.
-    run_as_target bash -c "$KVM_TEST_CMD" 2>/dev/null \
-        || error "$TARGET_USER cannot open /dev/kvm for reading and writing (the device belongs to $(stat -c '%U:%G' /dev/kvm) and has mode $(stat -c '%a' /dev/kvm))."
 fi
 
 echo "    /dev/kvm: $TARGET_USER can open it for reading and writing"
@@ -675,7 +740,7 @@ echo
 echo "Architecture     : $ARCH"
 echo "Version          : $FINAL_VERSION"
 echo "Kernel           : $(uname -r)"
-echo "KVM Status       : verified (read/write access configured)"
+echo "KVM Status       : read/write for $TARGET_USER"
 echo "TUN/TAP          : verified"
 echo "Binary           : $BIN_DIR/cloud-hypervisor"
 echo "Data Directory   : $DATA_ROOT"

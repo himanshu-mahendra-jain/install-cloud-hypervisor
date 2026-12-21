@@ -10,7 +10,7 @@ The installer downloads the official static Cloud Hypervisor binary, checks the 
 * Hardware virtualization enabled (Intel VT-x, AMD-V, or nested KVM)
 * `/dev/kvm`, `/dev/net/tun`, and root privileges or `sudo`
 
-The installer accepts any distribution whose `/etc/os-release` has `ID=debian` or `debian` in `ID_LIKE`. Before it downloads Cloud Hypervisor, it checks CPU virtualization support on x86_64, `/dev/kvm`, and TUN/TAP. If `/dev/net/tun` is missing, it tries to load the `tun` module and stops if the device is still missing. The demo needs TUN/TAP because it attaches a host TAP interface to the VM.
+The installer accepts any distribution whose `/etc/os-release` has `ID=debian` or `debian` in `ID_LIKE`. Before it installs a package or downloads Cloud Hypervisor, it checks the architecture, CPU virtualization support on x86_64, `/dev/kvm`, and TUN/TAP. If `/dev/net/tun` is missing, it tries to load the `tun` module and stops if the device is still missing. The demo needs TUN/TAP because it attaches a host TAP interface to the VM.
 
 ## What It Installs
 
@@ -25,9 +25,7 @@ chmod +x install-cloud-hypervisor.sh
 sudo ./install-cloud-hypervisor.sh
 ```
 
-Run as a non-root user, the installer re-runs itself through `sudo`. It needs root to manage the system-wide binary, the KVM permissions, the udev rule, and the data directories.
-
-The binary is installed to `/usr/local/bin/cloud-hypervisor` (`root:root`, `0755`), so it is on the normal `PATH`. Verify with `cloud-hypervisor --version`. The installer itself runs the binary as the target user.
+Run as a non-root user, the installer re-runs itself through `sudo`. It can't do that when it is piped into a shell, so pipe it into `sudo bash` instead. It needs root to manage the system-wide binary, the KVM permissions, the udev rule, and the data directories. Neither script takes arguments: `-h`, `--help` and `help` print a short usage text, and any other argument stops the script before it changes anything. The binary is installed to `/usr/local/bin/cloud-hypervisor` (`root:root`, `0755`), so it is on the normal `PATH`. Verify with `cloud-hypervisor --version`. The installer itself runs the binary as the target user.
 
 The installer is safe to re-run, and a run that starts while another is in progress stops at once. Each run repeats the host checks, installs missing packages, looks up the latest stable release, sets up KVM permissions, creates the data directories if they are missing, and tests the installed binary. It downloads and replaces the binary only when a newer release exists, and it keeps an installed version that is newer than the latest release (a source build, say); `FORCE=1` reinstalls anyway. The new binary replaces the old one in one atomic rename.
 
@@ -44,7 +42,7 @@ Each release's README states a minimum host kernel, and a release can refuse to 
 
 ## Target User and KVM
 
-When run through `sudo`, both scripts take the target user from `SUDO_USER`; set `TARGET_USER=<name>` to choose another existing account. Run directly as root without `TARGET_USER`, they use root: the installer then gives no other user access to KVM, the demo builds the kernel and runs the VM as root, and both say so. The installer gives the target user access to KVM and runs the installed binary as that user. In the demo, that user owns the VM files, builds the kernel and runs the VM. Cloud Hypervisor is never placed in the user's home directory.
+When run through `sudo`, both scripts take the target user from `SUDO_USER`; set `TARGET_USER` to the name or the user ID of another existing account. Run directly as root without `TARGET_USER`, they use root: the installer then gives no other user access to KVM, the demo builds the kernel and runs the VM as root, and both say so. The installer gives the target user access to KVM and runs the installed binary as that user. In the demo, that user owns the VM files, builds the kernel and runs the VM. Cloud Hypervisor is never placed in the user's home directory.
 
 The installer checks that `/dev/kvm` exists and is a character device, and stops unless both root and the target user can open it for reading and writing. It creates the `kvm` group if needed, adds the target user to it, and on a host with udev writes `/etc/udev/rules.d/99-kvm.rules`, unless a file of that name already exists without this rule:
 
@@ -52,7 +50,7 @@ The installer checks that `/dev/kvm` exists and is a character device, and stops
 KERNEL=="kvm", GROUP="kvm", MODE="0660"
 ```
 
-It also tries to set an ACL entry on `/dev/kvm`, so that a shell the user already has open can use KVM at once. On a host with systemd's `uaccess` udev rule that entry does not last: the kernel sends an event for `/dev/kvm` when a VM starts or stops, and udev then rewrites the device's ACL without it. After that, a shell opened before the install needs a new login, or `newgrp kvm`, to get the `kvm` group. The installer says so on the run that adds the user to the group. The scripts are not affected, because they start the user's commands with the user's current groups.
+It also tries to set an ACL entry on `/dev/kvm`, so that a shell the user already has open can use KVM at once. It tests the user's access before it sets that entry, so the access it reports comes from the user's groups. On a host with systemd's `uaccess` udev rule that entry does not last: the kernel sends an event for `/dev/kvm` when a VM starts or stops, and udev then rewrites the device's ACL without it. After that, a shell opened before the install needs a new login, or `newgrp kvm`, to get the `kvm` group. The installer says so on the run that adds the user to the group. The scripts are not affected, because they start the user's commands with the user's current groups.
 
 ## Release Download and Validation
 
@@ -69,7 +67,7 @@ chmod +x cloud-hypervisor-demo-alpine.sh
 sudo ./cloud-hypervisor-demo-alpine.sh
 ```
 
-The script re-runs itself through `sudo` when needed and installs missing packages (`e2fsprogs`, `iproute2`, `nftables`, `git`, `gcc`, `make`, `libc6-dev`, `bc`, `bison`, `flex`, `perl`, `pkgconf`, `libssl-dev`, `libelf-dev`, `dwarves`, and others). Only one instance can run at a time. The VM runs in the foreground with its serial console attached to the terminal; run `poweroff` inside the VM to stop it. The demo keeps its files in a directory with mode `0700` that the target user owns. Root creates the directory and then reads and writes everything in it as the target user, so a link placed there cannot lead root to another file; the demo stops if the directory belongs to someone else or is writable by other users.
+The script re-runs itself through `sudo` in the same way as the installer, and installs missing packages (`e2fsprogs`, `iproute2`, `nftables`, `git`, `gcc`, `make`, `libc6-dev`, `bc`, `bison`, `flex`, `perl`, `pkgconf`, `libssl-dev`, `libelf-dev`, `dwarves`, and others). Only one instance can run at a time. The VM runs in the foreground with its serial console attached to the terminal; run `poweroff` inside the VM to stop it. The demo keeps its files in a directory with mode `0700` that the target user owns. Root creates the directory and then reads and writes everything in it as the target user, so a link placed there cannot lead root to another file; the demo stops if the directory belongs to someone else or is writable by other users.
 
 ```text
 /var/lib/cloud-hypervisor-data/test-alpine/
@@ -124,13 +122,16 @@ The demo stops on a non-x86_64 host, when `/dev/kvm` or `/dev/net/tun` is missin
 ```text
 .
 ├── .github/
-│   ├── dependabot.yml               # Weekly updates for the workflow's actions
+│   ├── dependabot.yml               # Weekly updates for the workflows' actions
 │   └── workflows/
-│       └── lint.yml                 # Runs shellcheck on both scripts
+│       ├── lint.yml                 # Runs shellcheck on the scripts
+│       └── vm-cycle.yml             # Runs the test below on a GitHub runner, on each pull request and weekly
 ├── LICENSE
 ├── README.md
 ├── install-cloud-hypervisor.sh      # The installer
-└── cloud-hypervisor-demo-alpine.sh  # The Alpine Linux VM demo
+├── cloud-hypervisor-demo-alpine.sh  # The Alpine Linux VM demo
+└── tests/
+    └── install-and-vm-cycle.sh      # Runs the installer and the VM's whole cycle, and checks each step
 ```
 
 ## Result
@@ -145,7 +146,7 @@ A successful installation reports something like:
 Architecture     : x86_64
 Version          : <version>
 Kernel           : <kernel>
-KVM Status       : verified (read/write access configured)
+KVM Status       : read/write for <user>
 TUN/TAP          : verified
 Binary           : /usr/local/bin/cloud-hypervisor
 Data Directory   : /var/lib/cloud-hypervisor-data
