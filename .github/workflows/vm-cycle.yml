@@ -1,0 +1,34 @@
+name: VM cycle
+
+# There is no run on a push to main. GitHub's rule for the main branch lets a
+# pull request merge only when it is up to date with main and this check has
+# passed, so the merge puts on main the same files that the test ran on.
+on:
+  pull_request:
+  # The scripts install the newest Cloud Hypervisor release that the host
+  # supports, build the guest kernel from the newest release of Cloud
+  # Hypervisor's kernel repository and download the newest Alpine release, so
+  # they can break without a change in this repository. The weekly run finds
+  # that.
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vm-cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # No later step uses git, so the checkout does not leave the job's token
+      # in the git configuration.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # GitHub's Linux runners offer KVM through /dev/kvm. The test runs as
+      # root, and the installer in it sets up the device's permissions.
+      - name: Run the installer and the VM's whole cycle
+        run: sudo tests/install-and-vm-cycle.sh

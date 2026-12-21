@@ -1,9 +1,13 @@
 name: Lint
 
+# There is no run on a push to main. GitHub's rule for the main branch lets a
+# pull request merge only when it is up to date with main and this check has
+# passed, so the merge puts on main the same files that were linted.
 on:
   pull_request:
-  push:
-    branches: [main]
+  # A run that is started by hand can lint main itself, which no run on a
+  # pull request does.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,4 +25,4 @@ jobs:
 
       # GitHub's Ubuntu runners come with shellcheck installed.
       - name: Lint with shellcheck
-        run: shellcheck install-cloud-hypervisor.sh cloud-hypervisor-demo-alpine.sh
+        run: shellcheck install-cloud-hypervisor.sh cloud-hypervisor-demo-alpine.sh tests/install-and-vm-cycle.sh

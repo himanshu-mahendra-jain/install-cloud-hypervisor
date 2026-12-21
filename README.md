@@ -25,9 +25,7 @@ chmod +x install-cloud-hypervisor.sh
 sudo ./install-cloud-hypervisor.sh
 ```
 
-Run as a non-root user, the installer re-runs itself through `sudo`. It can't do that when it is piped into a shell, so pipe it into `sudo bash` instead. It needs root to manage the system-wide binary, the KVM permissions, the udev rule, and the data directories. Neither script takes arguments: `-h`, `--help` and `help` print a short usage text, and any other argument stops the script before it changes anything.
-
-The binary is installed to `/usr/local/bin/cloud-hypervisor` (`root:root`, `0755`), so it is on the normal `PATH`. Verify with `cloud-hypervisor --version`. The installer itself runs the binary as the target user.
+Run as a non-root user, the installer re-runs itself through `sudo`. It can't do that when it is piped into a shell, so pipe it into `sudo bash` instead. It needs root to manage the system-wide binary, the KVM permissions, the udev rule, and the data directories. Neither script takes arguments: `-h`, `--help` and `help` print a short usage text, and any other argument stops the script before it changes anything. The binary is installed to `/usr/local/bin/cloud-hypervisor` (`root:root`, `0755`), so it is on the normal `PATH`. Verify with `cloud-hypervisor --version`. The installer itself runs the binary as the target user.
 
 The installer is safe to re-run, and a run that starts while another is in progress stops at once. Each run repeats the host checks, installs missing packages, looks up the latest stable release, sets up KVM permissions, creates the data directories if they are missing, and tests the installed binary. It downloads and replaces the binary only when a newer release exists, and it keeps an installed version that is newer than the latest release (a source build, say); `FORCE=1` reinstalls anyway. The new binary replaces the old one in one atomic rename.
 
@@ -124,13 +122,16 @@ The demo stops on a non-x86_64 host, when `/dev/kvm` or `/dev/net/tun` is missin
 ```text
 .
 ├── .github/
-│   ├── dependabot.yml               # Weekly updates for the workflow's actions
+│   ├── dependabot.yml               # Weekly updates for the workflows' actions
 │   └── workflows/
-│       └── lint.yml                 # Runs shellcheck on both scripts
+│       ├── lint.yml                 # Runs shellcheck on the scripts
+│       └── vm-cycle.yml             # Runs the test below on a GitHub runner, on each pull request and weekly
 ├── LICENSE
 ├── README.md
 ├── install-cloud-hypervisor.sh      # The installer
-└── cloud-hypervisor-demo-alpine.sh  # The Alpine Linux VM demo
+├── cloud-hypervisor-demo-alpine.sh  # The Alpine Linux VM demo
+└── tests/
+    └── install-and-vm-cycle.sh      # Runs the installer and the VM's whole cycle, and checks each step
 ```
 
 ## Result
