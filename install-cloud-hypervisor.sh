@@ -131,6 +131,12 @@ TMP_DIR=""
 STAGED_BINARY="$BIN_DIR/.cloud-hypervisor.new"
 
 cleanup() {
+    # Both removals must run even when the first one fails or another
+    # signal arrives, as it does when sudo closes its terminal after
+    # passing on a hangup.
+    set +e
+    trap '' HUP INT PIPE TERM
+
     if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
         rm -rf -- "$TMP_DIR"
     fi
@@ -140,7 +146,13 @@ cleanup() {
     rm -f -- "$STAGED_BINARY"
 }
 
+# A signal ends the script through exit, so that the cleanup runs and the
+# exit status names the signal.
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
 
 # ------------------------------------------------------------
 # Check distribution
